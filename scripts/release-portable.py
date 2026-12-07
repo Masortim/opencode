@@ -154,9 +154,21 @@ def publish(repo, tag):
 
 
 def abort(repo, tag):
-    current = release(repo, tag)
+    if not TAG_RE.fullmatch(tag):
+        raise ValueError(f"Not an automation-managed portable tag: {tag}")
+    matches = [item for item in api(repo, "releases?per_page=100") if item["tag_name"] == tag]
+    if not matches:
+        print(f"No staging release found for {tag}; nothing to clean up.")
+        return
+    if len(matches) != 1:
+        raise ValueError(f"Expected one staging release for {tag}, found {len(matches)}")
+    current = matches[0]
+    if MARKER not in (current.get("body") or ""):
+        raise ValueError("Refusing to delete a release not created by this portable workflow")
     if current["draft"]:
-        command("release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag")
+        # Drafts may not have a Git ref yet. Delete the release API object directly;
+        # `gh release delete --cleanup-tag` fails with 422 when that ref is absent.
+        api(repo, f"releases/{current['id']}", "DELETE")
         print(f"Removed incomplete draft {tag}; published releases were not touched.")
 
 

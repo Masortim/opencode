@@ -21,6 +21,9 @@ def launcher(pkg):
 
 def stop(process):
     subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+    # Electron can detach renderer/crashpad children from the PowerShell launcher.
+    # On this disposable CI runner, also stop any remaining packaged app processes.
+    subprocess.run(["taskkill", "/IM", "OpenCode.exe", "/T", "/F"], capture_output=True)
     try:
         process.wait(timeout=8)
     except subprocess.TimeoutExpired:
@@ -88,7 +91,10 @@ def verify(pkg):
         raise ValueError("Patched ASAR header does not match BUILD.json")
     print("  ok: Electron payload, portable patches and updater removal")
 
-    with tempfile.TemporaryDirectory(prefix="opencode-verify-") as temp:
+    # Electron descendants may briefly retain the inherited smoke-log handle after
+    # taskkill returns. Best-effort cleanup prevents that transient Windows lock
+    # from invalidating an otherwise successful app smoke-test.
+    with tempfile.TemporaryDirectory(prefix="opencode-verify-", ignore_cleanup_errors=True) as temp:
         home = Path(temp)
         env = os.environ.copy()
         env.update(HOME=str(home), USERPROFILE=str(home), OPENCODE_PORT="0")

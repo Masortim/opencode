@@ -58,9 +58,27 @@ class ReleaseTests(unittest.TestCase):
 
     def test_abort_never_deletes_a_published_release(self):
         current = dict(self.current(), draft=False)
-        with patch.object(release, "api", return_value=[current]), patch.object(release, "command") as command:
+        with patch.object(release, "api", return_value=[current]) as api, patch.object(release, "command") as command:
             release.abort("owner/repo", current["tag_name"])
+            self.assertEqual(api.call_count, 1)
             command.assert_not_called()
+
+    def test_abort_deletes_draft_without_requiring_a_tag_ref(self):
+        current = self.current()
+        calls = []
+        def api(repo, endpoint, method="GET", payload=None):
+            calls.append((endpoint, method))
+            return [current] if method == "GET" else None
+        with patch.object(release, "api", side_effect=api), patch.object(release, "command") as command:
+            release.abort("owner/repo", current["tag_name"])
+        self.assertEqual(calls, [("releases?per_page=100", "GET"), ("releases/1", "DELETE")])
+        command.assert_not_called()
+
+    def test_abort_is_idempotent_when_failed_draft_was_already_removed(self):
+        with patch.object(release, "api", return_value=[]) as api, patch.object(release, "command") as command:
+            release.abort("owner/repo", "portable-v2.4.5-r33-a1")
+        api.assert_called_once_with("owner/repo", "releases?per_page=100")
+        command.assert_not_called()
 
     def test_only_automation_owned_tags_and_marker_can_be_changed(self):
         with patch.object(release, "api") as api:
