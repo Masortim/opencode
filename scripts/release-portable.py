@@ -205,7 +205,8 @@ def publish(repo, tag):
 def abort(repo, tag):
     current = release(repo, tag)
     if current["draft"]:
-        command("release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag")
+        # Draft releases do not yet have a Git ref; --cleanup-tag makes gh report 422 after deletion.
+        command("release", "delete", tag, "--repo", repo, "--yes")
         print(f"Removed incomplete draft {tag}; published releases were not touched.")
 
 

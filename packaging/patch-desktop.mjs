@@ -21,8 +21,9 @@ function memberChain(node) {
   return { base: node, properties }
 }
 function effectFunction(node, name) {
+  // Minifiers often collapse `Effect.fn` to a short identifier, but preserve the diagnostic name.
   return node?.type === "CallExpression" && node.callee?.type === "CallExpression" &&
-    property(node.callee.callee, "fn") && staticString(node.callee.arguments[0]) === name &&
+    staticString(node.callee.arguments[0]) === name &&
     ["FunctionExpression", "ArrowFunctionExpression"].includes(node.arguments[0]?.type) ? node.arguments[0] : undefined
 }
 

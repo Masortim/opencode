@@ -12,7 +12,7 @@ function prepare(){
   Object.assign(process.env,{...shellEnv,OPENCODE_EXPERIMENTAL_ICON_DISCOVERY:"true",OPENCODE_CLIENT:"desktop"});
   if(app.isPackaged||process.env.OPENCODE_DESKTOP_DISABLE_PROTOCOL_REGISTRATION!=="1")app.setAsDefaultProtocolClient("opencode");
 }
-const probe=Effect.fn("BackgroundService.probe")(function*(){const service=yield* Effect.promise(takeSidecarProbe);return service;});
+const probe=x(\`BackgroundService.probe\`)(function*(){const service=yield* P(takeSidecarProbe);return service;});
 function startService(){
   const setup={file:"/portable/state/opencode/service.json",client:{Service:{
     stop:(options)=>{events.push(["stop",options]);return Promise.resolve()},
@@ -33,7 +33,7 @@ for (const platform of ["linux", "darwin", "win32"]) {
       XDG_DATA_HOME: "/host/data", XDG_CONFIG_HOME: "/host/config", XDG_STATE_HOME: "/host/state",
       OPENCODE_DESKTOP_TEST_ROOT: "/wrong-root", PATH: "/host/bin",
     }
-    vm.runInNewContext(code, { process, shellEnv, Effect: { fn: () => (value) => value }, events: [],
+    vm.runInNewContext(code, { process, shellEnv, x: () => (value) => value, events: [],
       app: { isPackaged: true, setAsDefaultProtocolClient() { registrations++ } } })
     assert.equal(environment, 1)
     assert.equal(protocol, 1)
@@ -53,7 +53,7 @@ test("portable desktop skips stale sidecar adoption and replaces only its local 
   const patched = patchBundle(source + String.fromCharCode(10) + ";globalThis.probeFixture=probe;globalThis.startServiceFixture=startService;")
   assert.equal(patched.service_probe, 1)
   assert.equal(patched.service_ensure, 1)
-  const context = { process, shellEnv: null, events, Effect: { fn: () => (value) => value },
+  const context = { process, shellEnv: null, events, x: () => (value) => value,
     app: { isPackaged: true, setAsDefaultProtocolClient() {} } }
   vm.runInNewContext(patched.code, context)
   const probed = context.probeFixture().next()
@@ -67,7 +67,7 @@ test("portable desktop skips stale sidecar adoption and replaces only its local 
 
   const ordinaryEvents = []
   const ordinary = { process: { env: {} }, shellEnv: null, events: ordinaryEvents,
-    Effect: { fn: () => (value) => value }, app: { isPackaged: true, setAsDefaultProtocolClient() {} } }
+    x: () => (value) => value, app: { isPackaged: true, setAsDefaultProtocolClient() {} } }
   vm.runInNewContext(patched.code, ordinary)
   await ordinary.startServiceFixture()
   assert.deepEqual(JSON.parse(JSON.stringify(ordinaryEvents)), [["ensure", { version: "2.4.5" }]])
@@ -76,7 +76,7 @@ test("portable desktop skips stale sidecar adoption and replaces only its local 
 test("preserve Linux short IPC alias across shell environment merge", () => {
   const process = { env: { OPENCODE_DESKTOP_TEST_ROOT: "/a/deeply/nested/portable", OPENCODE_PORTABLE_TMP: "/tmp/ocp.test/t" } }
   vm.runInNewContext(patchBundle(source).code, { process, shellEnv: { TMPDIR: "/host/tmp", OPENCODE_PORTABLE_TMP: "/wrong" },
-    Effect: { fn: () => (value) => value }, events: [], app: { isPackaged: true } })
+    x: () => (value) => value, events: [], app: { isPackaged: true } })
   assert.equal(process.env.TMPDIR, "/tmp/ocp.test/t")
   assert.equal(process.env.TEMP, "/tmp/ocp.test/t")
   assert.equal(process.env.OPENCODE_PORTABLE_TMP, "/tmp/ocp.test/t")
@@ -87,7 +87,7 @@ test("keep the virtual free provider config through an overriding login shell", 
   const content = '{"model":"portable-free/auto","providers":{"portable-free":{"settings":{"apiKey":"local-only"}}}}'
   const process = { env: { OPENCODE_DESKTOP_TEST_ROOT: "/portable", OPENCODE_CONFIG_CONTENT: content } }
   vm.runInNewContext(patchBundle(source).code, { process, shellEnv: { OPENCODE_CONFIG_CONTENT: '{"model":"paid/model"}' },
-    Effect: { fn: () => (value) => value }, events: [], app: { isPackaged: true } })
+    x: () => (value) => value, events: [], app: { isPackaged: true } })
   assert.equal(process.env.OPENCODE_CONFIG_CONTENT, content)
 })
 
