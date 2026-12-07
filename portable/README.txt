@@ -27,7 +27,7 @@ Modes (run.bat / run.command accept the same switches):
   ./run.sh --cli debug paths
   ./run.sh --serve          Explicit local web-server mode
   ./run.sh --free-settings  Local consent/settings page (save to finish)
-  ./run.sh --free-status    Eligible pool, last selection, cooldowns; no generation
+  ./run.sh --free-status    Pool, last selection/error, cooldowns; no generation
   ./run.sh --free-stop      Stop router before moving the folder; close apps first
 portable.ini: CLI_ONLY=1 changes the default to CLI; explicit switches win.
 
@@ -47,11 +47,19 @@ Ranking: optional manual priority, coding specialization, reasoning, context,
 recency. This is a transparent heuristic, NOT an objective quality benchmark.
 Text + JSON function tools only; images/audio/paid web plugins are not forwarded.
 
-Before any output, transient errors can switch model/provider (max 6 attempts).
+Before any output, transient errors and explicit model-specific parameter/schema/
+context rejections can switch free model/provider (max 6 attempts). Per-API tool
+choice, token-limit and reasoning-history requirements are respected. No-op defaults
+may be omitted, but tool schemas, optional arguments, strict=true and forced tool
+choice are NEVER weakened to fit a model. Known incompatible models are skipped.
+Unknown request/schema errors and explicit content-policy rejections are NOT replayed.
 401/402/403/429 cool down the WHOLE provider; Retry-After/reset is honored;
 explicit daily quota exhaustion without reset waits until next UTC midnight.
 Cooldowns survive restarts. No key/account cycling or quota bypass.
 No eligible free model: stop with an explanation, never use a paid model.
+--free-status/settings show lastError: provider, model, HTTP status, safe category,
+known code/parameter. Raw provider errors can echo prompts/keys and are NOT logged
+or included in diagnostics. Do not share keys or conversation history for a bug report.
 After response/tool-call output starts, NEVER replay automatically: avoid duplicate
 side effects. Malformed conversations are not retried across providers.
 

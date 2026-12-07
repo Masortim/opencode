@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile, rename, chmod } from "node:fs/promises"
 import path from "node:path"
 import { once } from "node:events"
 import { SOURCES, normalizeCatalogue, qualityScore, readJSON, readText, requestFor } from "./catalogue.mjs"
+import { compatibleRequest, upstreamFailure, validateRequest } from "./protocol.mjs"
 import { PAGE, SCRIPT } from "./settings-ui.mjs"
 
 export const DEFAULTS = Object.freeze({ version: 1, enabled: false, providers: { opencode: true, openrouter: true }, preferred: [], openrouterKey: "" })
@@ -60,7 +61,7 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
   let saving = Promise.resolve()
   const save = () => (saving = saving.then(() => atomicJSON(stateFile, state)))
   const cache = new Map(); const loading = new Map()
-  let last = null; let active = 0; let settingsSerial = 0; let touchedAt = now()
+  let last = null; let lastError = null; let active = 0; let settingsSerial = 0; let touchedAt = now()
   const leases = new Map()
   const hasKey = () => Boolean(settings.openrouterKey || env.OPENROUTER_API_KEY)
   const providerEnabled = (id) => settings.providers[id] && (id !== "openrouter" || hasKey())
@@ -86,61 +87,71 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
     const input = Buffer.byteLength(JSON.stringify({ messages: request.messages || [], tools: request.tools || [] })) // conservative UTF-8 bound, not exact tokens
     const output = Math.min(request.max_tokens || request.max_completion_tokens || 8192, 8192)
     const all = (await Promise.all(Object.keys(SOURCES).filter((id) => (state.providers[id]?.until || 0) <= now()).map(catalogue))).flat()
-    return all.filter((m) => m.context >= input + output + 1024 && !blocked(m))
+    return all.filter((m) => m.context >= input + output + 1024 && !blocked(m) && compatibleRequest(m, request))
       .sort((a, b) => qualityScore(b, settings.preferred, now()) - qualityScore(a, settings.preferred, now()) || a.id.localeCompare(b.id))
   }
-  async function cool(model, response, text = "") {
+  async function cool(model, response, text = "", reason = "") {
     const shared = [401, 402, 403, 429].includes(response.status)
     const until = shared ? retryUntil(response, text, now()) : now() + (response.status === 404 ? 3600000 : 30000)
     const target = shared ? state.providers : state.models
-    target[shared ? model.provider : `${model.provider}/${model.id}`] = { until, reason: `HTTP ${response.status}` }
+    target[shared ? model.provider : `${model.provider}/${model.id}`] = { until, reason: `HTTP ${response.status}${reason ? " " + reason : ""}` }
     await save()
   }
 
   async function completion(req, res, body) {
     if (!settings.enabled) return errorJSON(res, 403, "Auto Free is disabled; enable it in the portable settings first", "router_disabled")
-    if (!body || body.model !== "auto" || !Array.isArray(body.messages) || !body.messages.length ||
-        body.stream !== undefined && typeof body.stream !== "boolean" ||
-        [body.max_tokens, body.max_completion_tokens].some((v) => v !== undefined && (!Number.isInteger(v) || v < 1 || v > 131072)) ||
-        body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > 128 || body.tools.some((v) => v.type !== "function"))) {
-      return errorJSON(res, 400, "Expected model=auto and an OpenAI text/function-tool conversation", "invalid_request_error")
-    }
-    // Do not silently send images/files to a text-only fallback or a remote URL to a provider.
-    if (body.messages.some((m) => !m || !["system", "developer", "user", "assistant", "tool"].includes(m.role) || Array.isArray(m.content) && m.content.some((part) => !part || part.type !== "text"))) return errorJSON(res, 400, "Auto Free currently supports text and JSON function tools only", "unsupported_media")
+    const invalid = validateRequest(body)
+    if (invalid) return errorJSON(res, 400, invalid.message, invalid.type)
     if (active >= 2) return errorJSON(res, 429, "Two free requests are already active; wait before retrying", "router_busy")
     active++
     const abort = new AbortController()
     const disconnect = () => { if (!res.writableEnded) abort.abort() }
     res.on("close", disconnect)
-    const attempted = []
+    const attempted = []; const failures = []
+    const failed = async (model, status, headers, payload = "") => {
+      const failure = upstreamFailure(model, status, payload)
+      failures.push(failure)
+      lastError = { ...failure, at: now() }
+      if (!failure.retryable) {
+        const detail = [failure.code, failure.parameter].filter(Boolean).join(", ")
+        const { message, ...diagnostic } = failure
+        errorJSON(res, failure.status, `${message} (${model.provider}/${model.id}, HTTP ${failure.status}${detail ? "; " + detail : ""}). No paid fallback was attempted.`, "upstream_request_error", { ...diagnostic, attempted })
+        return true
+      }
+      // Genuine request errors do not poison a model for unrelated conversations.
+      // Compatibility failures cool only that model; quotas/access still cool the provider.
+      await cool(model, { status: failure.status, headers }, typeof payload === "string" ? payload : JSON.stringify(payload), failure.reason)
+      return false
+    }
     try {
       const pool = await candidates(body)
       for (const model of pool) {
         if (abort.signal.aborted) return
-        if (blocked(model) || attempted.length >= 6) continue
+        if (attempted.length >= 6) break
+        if (blocked(model) || !providerEnabled(model.provider)) continue
+        if (!settings.enabled) return errorJSON(res, 403, "Auto Free was disabled; no further provider was contacted", "router_disabled")
         attempted.push(`${model.provider}/${model.id}`)
-        const outgoing = requestFor(model, body, settings, env)
+        const outgoing = requestFor(model, body, settings, env, req.headers)
         let response
         try {
           response = await fetchImpl(outgoing.url, { method: "POST", headers: outgoing.headers, body: JSON.stringify(outgoing.body),
             signal: AbortSignal.any([abort.signal, AbortSignal.timeout(120000)]), redirect: "error" })
         } catch {
           if (abort.signal.aborted) return
-          await cool(model, { status: 503, headers: new Headers() })
+          await failed(model, 503, new Headers())
           continue
         }
         if (!response.ok) {
           let text = ""
           try { text = await readText(response, 65536) } catch {}
-          await cool(model, response, text)
-          // A malformed conversation/tool schema will be malformed everywhere. Do not replay it.
-          if ([400, 413, 422].includes(response.status)) return errorJSON(res, response.status, "Free provider rejected the conversation or tool schema", "upstream_request_error", { provider: model.provider })
+          if (await failed(model, response.status, response.headers, text)) return
           continue
         }
-        if (!body.stream) {
+        if (!body.stream || response.headers.get("content-type")?.includes("application/json")) {
           let value
-          try { value = await readJSON(response, 8 * 1024 * 1024) } catch { await cool(model, { status: 502, headers: new Headers() }); continue }
-          if (!Array.isArray(value.choices) || value.error) { await cool(model, { status: Number(value.error?.code) || 502, headers: response.headers }, JSON.stringify(value.error || {})); continue }
+          try { value = await readJSON(response, 8 * 1024 * 1024) } catch { await failed(model, 502, response.headers); continue }
+          if (value?.error) { if (await failed(model, 200, response.headers, value)) return; continue }
+          if (body.stream || !Array.isArray(value?.choices) || !value.choices.length) { await failed(model, 502, response.headers); continue }
           last = { provider: model.provider, model: model.id, at: now() }
           return json(res, 200, value, { "x-portable-free-model": attempted.at(-1) })
         }
@@ -166,7 +177,7 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
         if (abort.signal.aborted) { await reader?.cancel().catch(() => {}); return }
         if (!initialChoice) {
           await reader?.cancel().catch(() => {})
-          await cool(model, { status: Number(initialError?.code) || 502, headers: response.headers }, JSON.stringify(initialError || {}))
+          if (await failed(model, initialError ? 200 : 502, response.headers, initialError || "")) return
           continue
         }
         last = { provider: model.provider, model: model.id, at: now() }
@@ -184,7 +195,7 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
         return // NEVER replay a partially emitted response or tool call on another model.
       }
       const until = [...Object.values(state.providers), ...Object.values(state.models)].map((v) => v.until).filter((v) => v > now()).sort((a, b) => a - b)[0]
-      return errorJSON(res, 503, "No eligible free tool-capable model is available. Check provider keys, connectivity and cooldowns; no paid fallback was attempted.", "free_pool_unavailable", { attempted, retry_at: until ? new Date(Math.min(until, 8640000000000000)).toISOString() : null })
+      return errorJSON(res, 503, "No compatible free tool-capable model is available. Check provider keys, request compatibility and cooldowns; no paid fallback was attempted.", "free_pool_unavailable", { attempted, failures, retry_at: until ? new Date(Math.min(until, 8640000000000000)).toISOString() : null })
     } finally { active--; touchedAt = now(); res.off("close", disconnect) }
   }
 
@@ -227,7 +238,7 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
       }
       if (req.method === "GET" && url.pathname === "/v1/models") return json(res, 200, { object: "list", data: [{ id: "auto", object: "model", owned_by: "portable-free" }] })
       if (req.method === "GET" && url.pathname === "/status") return json(res, 200, {
-        settings: { ...settings, openrouterKey: undefined, hasOpenrouterKey: hasKey() }, last,
+        settings: { ...settings, openrouterKey: undefined, hasOpenrouterKey: hasKey() }, last, lastError,
         models: (await candidates()).map((m) => ({ ...m, score: qualityScore(m, settings.preferred, now()) })), cooldowns: state,
       })
       if (req.method === "POST" && url.pathname === "/settings") {
