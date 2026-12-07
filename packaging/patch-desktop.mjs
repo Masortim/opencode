@@ -7,8 +7,10 @@ import { realpathSync } from "node:fs"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 
+const staticString = (node) => node?.type === "Literal" ? node.value :
+  node?.type === "TemplateLiteral" && node.expressions.length === 0 ? node.quasis[0].value.cooked : undefined
 const property = (node, name) => node?.type === "MemberExpression" &&
-  (node.computed ? node.property.type === "Literal" && node.property.value === name : node.property.name === name)
+  (node.computed ? staticString(node.property) === name : node.property.name === name)
 const processEnv = (node) => property(node, "env") && node.object.type === "Identifier" && node.object.name === "process"
 
 export function patchBundle(code) {
@@ -20,7 +22,7 @@ export function patchBundle(code) {
     CallExpression(node) {
       if (property(node.callee, "assign") && node.callee.object.name === "Object" && processEnv(node.arguments[0])) {
         const settings = node.arguments.find((arg) => arg.type === "ObjectExpression" && arg.properties.some((p) =>
-          p.type === "Property" && (p.key.name ?? p.key.value) === "OPENCODE_CLIENT" && p.value.value === "desktop"))
+          p.type === "Property" && (p.key.name ?? staticString(p.key)) === "OPENCODE_CLIENT" && staticString(p.value) === "desktop"))
         if (settings) {
           environment++
           // Capture the root BEFORE login-shell environment is merged. Upstream deletes XDG_STATE_HOME on Windows
@@ -36,7 +38,7 @@ export function patchBundle(code) {
       }
       // Packaged upstream always registers the opencode: protocol, even when its disable env flag is set.
       // A portable copy must not overwrite the installed copy's OS association on every start.
-      if (property(node.callee, "setAsDefaultProtocolClient") && node.arguments[0]?.value === "opencode") {
+      if (property(node.callee, "setAsDefaultProtocolClient") && staticString(node.arguments[0]) === "opencode") {
         protocol++
         edits.push({ start: node.start, end: node.end, text: "false/* portable: no OS protocol registration */" })
       }
@@ -64,10 +66,15 @@ async function filesIn(root) {
 export async function patchDirectory(root) {
   const report = { environment: 0, protocol: 0, files: [] }
   const changes = []
+  const samples = []
   for (const file of await filesIn(root)) {
     const input = await readFile(file, "utf8")
     // Avoid parsing large unrelated bundles (the Effect runtime, etc.).
     if (!input.includes("OPENCODE_CLIENT") && !input.includes("setAsDefaultProtocolClient")) continue
+    for (const marker of ["OPENCODE_CLIENT", "setAsDefaultProtocolClient"]) {
+      const at = input.indexOf(marker)
+      if (at !== -1) samples.push(input.slice(Math.max(0, at - 100), at + 150))
+    }
     const result = patchBundle(input)
     report.environment += result.environment
     report.protocol += result.protocol
@@ -77,7 +84,7 @@ export async function patchDirectory(root) {
     }
   }
   if (report.environment !== 1 || report.protocol !== 1) {
-    throw new Error(`Unsupported upstream bundle: expected exactly one environment merge and one protocol registration, got ${JSON.stringify(report)}`)
+    throw new Error(`Unsupported upstream bundle: expected exactly one environment merge and one protocol registration, got ${JSON.stringify(report)}; source samples: ${JSON.stringify(samples)}`)
   }
   for (const [file, code] of changes) await writeFile(file, code)
   return report

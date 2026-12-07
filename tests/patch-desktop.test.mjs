@@ -45,6 +45,16 @@ test("minified/computed property names and unrelated Object.assign calls", () =>
   assert.ok(result.code.startsWith("let a=Object.assign({},x);"))
 })
 
+test("Rolldown production minifier uses static template literals", () => {
+  const input = 'Object.assign(process.env,{...b,OPENCODE_CLIENT:`desktop`});p.setAsDefaultProtocolClient(`opencode`);'
+  const result = patchBundle(input)
+  assert.equal(result.environment, 1)
+  assert.equal(result.protocol, 1)
+  const computed = 'Object[`assign`](process[`env`],{...b,[`OPENCODE_CLIENT`]:`desktop`});p[`setAsDefaultProtocolClient`](`opencode`);'
+  assert.equal(patchBundle(computed).environment, 1)
+  assert.equal(patchBundle(computed).protocol, 1)
+})
+
 test("no portable root: don't invent relative XDG paths", () => {
   const process = { env: {} }
   const input = 'Object.assign(process.env,{...shellEnv,OPENCODE_CLIENT:"desktop"})'
