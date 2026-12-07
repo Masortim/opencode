@@ -3,13 +3,8 @@
 /packaging/output/
 /.cache/
 /node_modules/
-*.AppImage
-*.tar.gz
-*.tgz
 *.zip
 *.exe
-*.dmg
-*.deb
 
 # Runtime data if a portable launcher is used from the repository root
 /data/

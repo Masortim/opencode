@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Assemble a portable OpenCode folder, without running an installer.
+"""Assemble the Windows x64 OpenCode desktop portable package without installing it.
 
-Native desktop is the default. --source npm is a separately named browser-only
-package, never an implicit fallback for a failed desktop download.
-Build dependencies: Python 3.10+, Node 22.12+ with `npm ci`; 7-Zip for Windows
-payloads; macOS/codesign for re-signing macOS bundles after the portable patch.
+Build dependencies: Python 3.10+, Node 22.12+ with `npm ci`, and 7-Zip.
+The installer is only opened as an archive; its setup program is never run.
 """
 from __future__ import annotations
 
@@ -14,14 +12,11 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
-import platform
-import plistlib
 import re
 import shutil
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -30,15 +25,9 @@ import zipfile
 from asar import Asar
 
 ROOT = Path(__file__).resolve().parent.parent
+TARGET = "windows-x64"
+ASSET = "opencode-desktop-win-x64.exe"
 RUNTIME_DIRS = ("data", "config", "cache", "state", "desktop", "session", "tmp", "workspace")
-DESKTOP_ASSETS = {
-    "linux-x64": "opencode-desktop-linux-amd64.deb",
-    "linux-arm64": "opencode-desktop-linux-arm64.deb",
-    "windows-x64": "opencode-desktop-win-x64.exe",
-    "windows-arm64": "opencode-desktop-win-arm64.exe",
-    "darwin-x64": "opencode-desktop-mac-x64.app.tar.gz",
-    "darwin-arm64": "opencode-desktop-mac-arm64.app.tar.gz",
-}
 
 
 def digest(file: Path, algorithm="sha256") -> str:
@@ -61,7 +50,7 @@ def verify(file: Path, expected: str):
 
 def download(url: str, dest: Path, expected: str, offline=False) -> Path:
     if dest.is_file():
-        verify(dest, expected)  # A cache hit is not a reason to skip verification.
+        verify(dest, expected)
         print(f"    verified cache: {dest.name}", flush=True)
         return dest
     if offline:
@@ -81,7 +70,6 @@ def download(url: str, dest: Path, expected: str, offline=False) -> Path:
 
 
 def safe_path(root: Path, name: str) -> Path:
-    # Reject both Windows and POSIX traversal, including when cross-building.
     name = name.replace("\\", "/")
     parts = PurePosixPath(name)
     if parts.is_absolute() or ".." in parts.parts or ":" in name:
@@ -90,67 +78,6 @@ def safe_path(root: Path, name: str) -> Path:
     if not result.resolve().is_relative_to(root.resolve()):
         raise ValueError(f"Archive path escapes destination: {name}")
     return result
-
-
-def extract_tar(file: Path, dest: Path, prefix: str | None = None):
-    dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(file, "r:*") as archive:
-        for item in archive:
-            target = safe_path(dest, item.name)
-            if prefix and not PurePosixPath(item.name).as_posix().startswith(prefix):
-                continue  # .deb system links/desktop entries are not part of the portable runtime.
-            if item.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif item.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.extractfile(item) as source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output)
-                target.chmod(item.mode & 0o777)  # Do not preserve setuid/setgid bits.
-            elif item.issym():
-                if Path(item.linkname).is_absolute() or "\\" in item.linkname:
-                    raise ValueError(f"Unsafe symlink: {item.name}")
-                resolved = (target.parent / item.linkname).resolve()
-                if not resolved.is_relative_to(dest.resolve()):
-                    raise ValueError(f"Symlink escapes destination: {item.name}")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.symlink_to(item.linkname)
-            elif item.islnk():
-                source = safe_path(dest, item.linkname)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                os.link(source, target)
-            else:
-                raise ValueError(f"Unsupported archive entry: {item.name}")
-
-
-def extract_deb(file: Path, dest: Path):
-    # Read the ar container directly: no dpkg, root, package manager, or postinst.
-    with file.open("rb") as stream:
-        if stream.read(8) != b"!<arch>\n":
-            raise ValueError("Invalid Debian ar container")
-        while header := stream.read(60):
-            if len(header) != 60 or header[58:] != b"`\n":
-                raise ValueError("Invalid ar member header")
-            name = header[:16].decode("ascii").strip().rstrip("/")
-            size = int(header[48:58])
-            if name.startswith("data.tar"):
-                if name.endswith(".zst"):
-                    raise ValueError("Unsupported zstd .deb; this builder expects the pinned xz/gzip release")
-                payload = dest.parent / "data-payload.tar"
-                with payload.open("wb") as output:
-                    remaining = size
-                    while remaining:
-                        block = stream.read(min(1024 * 1024, remaining))
-                        if not block:
-                            raise ValueError("Truncated .deb payload")
-                        output.write(block)
-                        remaining -= len(block)
-                try:
-                    extract_tar(payload, dest, prefix="opt/")
-                finally:
-                    payload.unlink()
-                return
-            stream.seek(size + size % 2, 1)
-    raise ValueError("No data.tar payload in .deb")
 
 
 def seven_zip(explicit=None) -> str:
@@ -163,24 +90,21 @@ def seven_zip(explicit=None) -> str:
     raise ValueError("Windows assembly requires 7-Zip at build time only (use --seven-zip PATH)")
 
 
-def extract_windows(installer: Path, dest: Path, arch: str, tool: str):
-    # Electron-builder's NSIS installer contains the runtime as app-64.7z/app-arm64.7z.
+def extract_windows(installer: Path, dest: Path, tool: str):
+    # Electron-builder's NSIS installer contains the runtime as app-64.7z.
     # Extract as DATA. Never run /S, msiexec, an installer, or registry-writing code.
     outer = dest.parent / "nsis"
     subprocess.run([tool, "x", "-y", f"-o{outer}", str(installer)], check=True, stdout=subprocess.DEVNULL)
-    name = "app-arm64.7z" if arch == "arm64" else "app-64.7z"
-    matches = list(outer.rglob(name))
-    # v2.4.5 also embeds the same payload as staged.7z for its update staging path.
+    matches = list(outer.rglob("app-64.7z"))
     if not matches:
         matches = list(outer.rglob("staged.7z"))
     if not matches:
-        raise ValueError(f"NSIS payload {name} not found; unsupported upstream installer layout")
+        raise ValueError("NSIS payload app-64.7z not found; unsupported upstream installer layout")
     subprocess.run([tool, "x", "-y", f"-o{dest}", str(matches[0])], check=True, stdout=subprocess.DEVNULL)
 
 
 def check_windows_integrity_fuse(executable: Path):
-    # Rewriting app.asar is safe only when the Windows Electron binary does not enforce
-    # the OLD ASAR hash embedded in its PE resources. Do not disable a security fuse.
+    # Rewriting app.asar is safe only when Electron does not enforce the OLD embedded hash.
     import mmap
     sentinel = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"
     with executable.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -216,90 +140,39 @@ def patch_desktop(resources: Path, work: Path) -> dict:
     return report
 
 
-def install_native(asset: Path, pkg: Path, os_name: str, arch: str, work: Path, tool=None) -> tuple[str, str, dict]:
+def install_native(asset: Path, pkg: Path, work: Path, tool: str) -> tuple[str, str, dict]:
     unpack = work / "unpack"
-    if os_name == "linux":
-        extract_deb(asset, unpack)
-    elif os_name == "darwin":
-        extract_tar(asset, unpack)
-    else:
-        extract_windows(asset, unpack, arch, tool)
+    extract_windows(asset, unpack, tool)
     archives = list(unpack.rglob("app.asar"))
     if len(archives) != 1:
         raise ValueError(f"Expected one app.asar, found {len(archives)}")
     original_resources = archives[0].parent
-    if os_name == "darwin":
-        bundles = list(unpack.glob("*.app"))
-        if len(bundles) != 1:
-            raise ValueError("Expected a single top-level macOS .app bundle")
-        app = pkg / "bin/OpenCode.app"
-        shutil.move(str(bundles[0]), app)
-        resources = app / "Contents/Resources"
-        info_file = app / "Contents/Info.plist"
-        info = plistlib.loads(info_file.read_bytes())
-        desktop = app / "Contents/MacOS" / info["CFBundleExecutable"]
-    else:
-        app = pkg / "bin/app"
-        shutil.move(str(original_resources.parent), app)
-        resources = app / "resources"
-        desktop = app / ("OpenCode.exe" if os_name == "windows" else "ai.opencode")
-    cli = resources / ("opencode-cli.exe" if os_name == "windows" else "opencode-cli")
+    app = pkg / "bin/app"
+    shutil.move(str(original_resources.parent), app)
+    resources = app / "resources"
+    desktop = app / "OpenCode.exe"
+    cli = resources / "opencode-cli.exe"
     for file in (desktop, cli, resources / "app.asar"):
         if not file.is_file() or file.stat().st_size == 0:
             raise ValueError(f"Required desktop file missing: {file}")
-    if os_name == "windows":
-        check_windows_integrity_fuse(desktop)
+    check_windows_integrity_fuse(desktop)
     report = patch_desktop(resources, work)
-    if os_name == "darwin":
-        if "ElectronAsarIntegrity" in info:
-            info["ElectronAsarIntegrity"]["Resources/app.asar"] = {
-                "algorithm": "SHA256", "hash": report["asar_header_sha256"]}
-            info_file.write_bytes(plistlib.dumps(info))
-        # Main bundle and update feed changed: never ship a broken upstream signature.
-        subprocess.run(["codesign", "--force", "--deep", "--sign", "-",
-                        "--preserve-metadata=identifier,entitlements,flags,runtime", str(app)], check=True)
-        subprocess.run(["codesign", "--verify", "--deep", str(app)], check=True)
-        report["macos_signature"] = "ad-hoc"
-    else:
-        report["macos_signature"] = None
-    if os_name != "windows":
-        desktop.chmod(desktop.stat().st_mode | 0o111)
-        cli.chmod(cli.stat().st_mode | 0o111)
     return desktop.relative_to(pkg).as_posix(), cli.relative_to(pkg).as_posix(), report
 
 
-def install_web(asset: Path, pkg: Path, os_name: str, work: Path) -> str:
-    unpack = work / "npm"
-    extract_tar(asset, unpack)
-    source = unpack / "package/bin/opencode"
-    if not source.is_file():
-        source = source.with_name("opencode.exe")
-    if not source.is_file():
-        raise ValueError("No CLI binary in npm tarball")
-    dest = pkg / "bin" / ("opencode.exe" if os_name == "windows" else "opencode")
-    shutil.copy2(source, dest)
-    dest.chmod(dest.stat().st_mode | 0o111)
-    return dest.relative_to(pkg).as_posix()
-
-
-def archive_package(pkg: Path, output: Path, kind: str) -> Path:
-    if kind == "zip":
-        archive = output / (pkg.name + ".zip")
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as stream:
-            for file in sorted(pkg.rglob("*")):
-                name = file.relative_to(output).as_posix()
-                if file.is_symlink():
-                    entry = zipfile.ZipInfo(name)
-                    entry.create_system = 3
-                    entry.external_attr = (stat.S_IFLNK | 0o777) << 16
-                    stream.writestr(entry, os.readlink(file))
-                else:
-                    stream.write(file, name)
-    else:
-        archive = output / (pkg.name + ".tar.gz")
-        with tarfile.open(archive, "w:gz") as stream:
-            stream.add(pkg, arcname=pkg.name)
-    (output / (archive.name + ".sha256")).write_text(f"{digest(archive)}  {archive.name}\n", encoding="ascii")
+def archive_package(pkg: Path, output: Path) -> Path:
+    archive = output / (pkg.name + ".zip")
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as stream:
+        for file in sorted(pkg.rglob("*")):
+            name = file.relative_to(output).as_posix()
+            if file.is_symlink():
+                entry = zipfile.ZipInfo(name)
+                entry.create_system = 3
+                entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+                stream.writestr(entry, os.readlink(file))
+            else:
+                stream.write(file, name)
+    (Path(str(archive) + ".sha256")).write_text(f"{digest(archive)}  {archive.name}\n", encoding="ascii")
     return archive
 
 
@@ -308,97 +181,62 @@ def build(args) -> Path:
     version = args.version or (ROOT / "VERSION").read_text().strip()
     if version != lock["version"]:
         raise ValueError("VERSION and packaging/upstream-lock.json must pin the same upstream release")
-    target = f"{args.os}-{args.arch}"
-    if target not in DESKTOP_ASSETS:
-        raise ValueError(f"Unsupported target: {target}")
-    web = args.source == "npm"
-    kind = "web" if web else "desktop"
+    entry = lock["assets"].get(ASSET)
+    if not entry:
+        raise ValueError(f"Pinned Windows asset missing from upstream lock: {ASSET}")
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    name = f"opencode-{'web-' if web else ''}portable-{target}"
+    name = f"opencode-portable-{TARGET}"
     dest = output / name
-    fmt = args.format or ("zip" if args.os == "windows" else "tar.gz")
-    if dest.exists() or (not args.no_archive and (output / f"{name}.{fmt}").exists()):
+    if dest.exists() or (not args.no_archive and (output / f"{name}.zip").exists()):
         raise ValueError(f"Refusing to overwrite {dest} or its archive (it may contain user data). Use a new --output.")
-    tool = None
-    if not web:
-        if not (ROOT / "node_modules/acorn").is_dir() or not shutil.which("node"):
-            raise ValueError("Native assembly requires Node 22.12+ and `npm ci` in the repository first")
-        if args.os == "windows":
-            tool = seven_zip(args.seven_zip)
-        if args.os == "darwin" and (sys.platform != "darwin" or not shutil.which("codesign")):
-            raise ValueError("Build macOS desktop on macOS with codesign (portable patch requires ad-hoc re-signing)")
+    if not (ROOT / "node_modules/acorn").is_dir() or not shutil.which("node"):
+        raise ValueError("Windows assembly requires Node 22.12+ and `npm ci` in the repository first")
+    tool = seven_zip(args.seven_zip)
     cache = Path(args.downloads).resolve() if args.downloads else output / ".downloads" / version
-    if web:
-        entry = lock["npm"][target]
-        expected = entry["integrity"]
-    else:
-        entry = lock["assets"][DESKTOP_ASSETS[target]]
-        expected = entry["sha256"]
-    print(f"==> OpenCode {version}: {kind}, {target}", flush=True)
-    asset = download(entry["url"], cache / entry["url"].rsplit("/", 1)[-1], expected, args.offline)
+    asset = download(entry["url"], cache / entry["url"].rsplit("/", 1)[-1], entry["sha256"], args.offline)
+    print(f"==> OpenCode {version}: Windows x64 desktop", flush=True)
     with tempfile.TemporaryDirectory(prefix=".assemble-", dir=output) as temp:
         work = Path(temp)
         pkg = work / name
         (pkg / "bin").mkdir(parents=True)
-        patches = {}
-        desktop_path = None
-        if web:
-            cli_path = install_web(asset, pkg, args.os, work)
-        else:
-            desktop_path, cli_path, patches = install_native(asset, pkg, args.os, args.arch, work, tool)
-        for file in ("run.sh", "run.command", "run.bat", "run.ps1", "portable.ini", "README.txt"):
+        desktop_path, cli_path, patches = install_native(asset, pkg, work, tool)
+        for file in ("run.bat", "run.ps1", "portable.ini", "README.txt"):
             shutil.copy2(ROOT / "portable" / file, pkg / file)
-        for file in ("run.sh", "run.command"):
-            (pkg / file).chmod(0o755)
         for directory in RUNTIME_DIRS:
             (pkg / directory).mkdir(mode=0o700)
         shutil.copytree(ROOT / "licenses", pkg / "licenses")
         shutil.copy2(ROOT / "LICENSE", pkg / "LICENSE")
         (pkg / "VERSION").write_text(version + "\n", encoding="ascii")
-        (pkg / "portable.kind").write_text(kind + "\n", encoding="ascii")
         (pkg / "cli.path").write_text(cli_path + "\n", encoding="ascii")
-        if desktop_path:
-            (pkg / "desktop.path").write_text(desktop_path + "\n", encoding="ascii")
-        manifest = {"upstream": lock["repository"], "version": version, "target": target, "kind": kind,
-                    "source": args.source, "asset": entry["url"], "asset_checksum": expected,
+        (pkg / "desktop.path").write_text(desktop_path + "\n", encoding="ascii")
+        manifest = {"upstream": lock["repository"], "version": version, "target": TARGET,
+                    "kind": "desktop", "asset": entry["url"], "asset_checksum": entry["sha256"],
                     "cli": cli_path, "desktop": desktop_path, "patches": patches}
         (pkg / "BUILD.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        # Never mix a new application build with an old profile, cached binary, or smoke-test database.
         pkg.rename(dest)
     if not args.no_archive:
-        archive = archive_package(dest, output, fmt)
+        archive = archive_package(dest, output)
         print(f"    archive: {archive} ({archive.stat().st_size // 1024 // 1024} MiB)")
     print(f"==> Ready: {dest}")
-    if web:
-        print("    Browser-only package, NOT an Electron desktop build. Browser profile is outside this folder.")
-    print(f"    Start: {dest / ('run.bat' if args.os == 'windows' else 'run.command' if args.os == 'darwin' else 'run.sh')}")
+    print(f"    Start: {dest / 'run.bat'}")
     return dest
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    host = {"Linux": "linux", "Windows": "windows", "Darwin": "darwin"}.get(platform.system(), "linux")
-    cpu = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
-    parser.add_argument("--os", choices=("linux", "windows", "darwin"), default=host)
-    parser.add_argument("--arch", choices=("x64", "arm64"), default=cpu)
-    parser.add_argument("--source", choices=("github", "npm"), default="github")
     parser.add_argument("--version", help="Must match VERSION and upstream-lock.json (no floating latest)")
     parser.add_argument("--output", default=str(ROOT / "dist"))
-    parser.add_argument("--downloads", help="Verified asset cache (also usable for offline assembly)")
+    parser.add_argument("--downloads", help="Verified Windows installer cache (also usable offline)")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--no-archive", action="store_true")
-    parser.add_argument("--format", choices=("zip", "tar.gz"))
     parser.add_argument("--seven-zip", help="Path to the build-time 7z/7zz executable")
     args = parser.parse_args()
     try:
         build(args)
-    except (ValueError, OSError, URLError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, URLError, subprocess.CalledProcessError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
-        if args.source == "github":
-            print("Desktop download/assembly failed; no browser-only substitute was produced.\n"
-                  "If release-assets.githubusercontent.com is blocked, build in GitHub Actions or supply\n"
-                  "the official asset with --downloads DIR --offline. See README.md.", file=sys.stderr)
+        print("Windows desktop download/assembly failed; no partial package was produced.", file=sys.stderr)
         return 1
     return 0
 
