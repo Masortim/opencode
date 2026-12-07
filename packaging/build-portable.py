@@ -119,20 +119,25 @@ def check_windows_integrity_fuse(executable: Path):
 
 def patch_desktop(resources: Path, work: Path) -> dict:
     archive = Asar(resources / "app.asar")
-    main = work / "main"
+    tree = work / "asar-tree"
+    console_logger = [name for name in archive.entries if name.endswith("node_modules/electron-log/src/main/initialize.js")]
+    if len(console_logger) != 1:
+        raise ValueError(f"Expected one electron-log console handler in app.asar, found {len(console_logger)}")
     for name in archive.entries:
-        if name.startswith("out/main/") and name.endswith((".js", ".mjs", ".cjs")):
-            target = safe_path(main, name.removeprefix("out/main/"))
+        if (name.startswith("out/main/") and name.endswith((".js", ".mjs", ".cjs"))) or name in console_logger:
+            target = safe_path(tree, name)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(archive.read(name))
-    if not main.exists():
+    if not (tree / "out/main").is_dir():
         raise ValueError("No out/main bundles in app.asar; unsupported upstream layout")
-    result = subprocess.run(["node", str(ROOT / "packaging/patch-desktop.mjs"), str(main)],
+    result = subprocess.run(["node", str(ROOT / "packaging/patch-desktop.mjs"), str(tree)],
                             text=True, capture_output=True)
     if result.returncode:
         raise ValueError(f"Portable desktop patch failed: {result.stderr.strip()}")
     report = json.loads(result.stdout)
-    changes = {"out/main/" + name: safe_path(main, name).read_bytes() for name in report["files"]}
+    if report.get("consoleMessage") != 1:
+        raise ValueError("Expected exactly one legacy electron-log console-message handler to patch")
+    changes = {name: safe_path(tree, name).read_bytes() for name in report["files"]}
     report["asar_header_sha256"] = archive.rewrite(changes)
     feed = resources / "app-update.yml"
     report["updater_feed_removed"] = feed.exists()

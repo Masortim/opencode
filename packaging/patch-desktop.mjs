@@ -18,8 +18,39 @@ export function patchBundle(code) {
   const edits = []
   let environment = 0
   let protocol = 0
+  let consoleMessage = 0
   simple(ast, {
     CallExpression(node) {
+      if (property(node.callee, "onEveryWebContentsEvent") && staticString(node.arguments[0]) === "console-message") {
+        const listener = node.arguments[1]
+        if ((listener?.type === "ArrowFunctionExpression" || listener?.type === "FunctionExpression") && listener.params.length >= 3) {
+          const [eventParam, levelParam, messageParam] = listener.params
+          if ([eventParam, levelParam, messageParam].every((param) => param.type === "Identifier")) {
+            const candidates = []
+            simple(listener.body, {
+              CallExpression(call) {
+                if (!property(call.callee, "processMessage") || call.arguments[0]?.type !== "ObjectExpression") return
+                const get = (key) => call.arguments[0].properties.find((item) => item.type === "Property" &&
+                  (item.key.name ?? staticString(item.key)) === key)?.value
+                const data = get("data")
+                const level = get("level")
+                if (data?.type !== "ArrayExpression" || data.elements.length !== 1 ||
+                    data.elements[0]?.type !== "Identifier" || data.elements[0].name !== messageParam.name ||
+                    level?.type !== "MemberExpression" || !level.computed || level.property.type !== "Identifier" ||
+                    level.property.name !== levelParam.name) return
+                candidates.push({ message: data.elements[0], level: level.property })
+              },
+            })
+            if (candidates.length === 1) {
+              const match = candidates[0]
+              edits.push({ start: eventParam.start, end: listener.params.at(-1).end, text: eventParam.name })
+              edits.push({ start: match.message.start, end: match.message.end, text: `${eventParam.name}.message` })
+              edits.push({ start: match.level.start, end: match.level.end, text: `${eventParam.name}.level` })
+              consoleMessage++
+            }
+          }
+        }
+      }
       if (property(node.callee, "assign") && node.callee.object.name === "Object" && processEnv(node.arguments[0])) {
         const settings = node.arguments.find((arg) => arg.type === "ObjectExpression" && arg.properties.some((p) =>
           p.type === "Property" && (p.key.name ?? staticString(p.key)) === "OPENCODE_CLIENT" && staticString(p.value) === "desktop"))
@@ -49,7 +80,7 @@ export function patchBundle(code) {
   }
   // Do not ship syntactically invalid JavaScript even if the upstream bundler changes.
   if (edits.length) parse(output, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true })
-  return { code: output, environment, protocol }
+  return { code: output, environment, protocol, consoleMessage }
 }
 
 async function filesIn(root) {
@@ -63,20 +94,21 @@ async function filesIn(root) {
 }
 
 export async function patchDirectory(root) {
-  const report = { environment: 0, protocol: 0, files: [] }
+  const report = { environment: 0, protocol: 0, consoleMessage: 0, files: [] }
   const changes = []
   const samples = []
   for (const file of await filesIn(root)) {
     const input = await readFile(file, "utf8")
     // Avoid parsing large unrelated bundles (the Effect runtime, etc.).
-    if (!input.includes("OPENCODE_CLIENT") && !input.includes("setAsDefaultProtocolClient")) continue
-    for (const marker of ["OPENCODE_CLIENT", "setAsDefaultProtocolClient"]) {
+    if (!input.includes("OPENCODE_CLIENT") && !input.includes("setAsDefaultProtocolClient") && !input.includes("console-message")) continue
+    for (const marker of ["OPENCODE_CLIENT", "setAsDefaultProtocolClient", "console-message"]) {
       const at = input.indexOf(marker)
       if (at !== -1) samples.push(input.slice(Math.max(0, at - 100), at + 150))
     }
     const result = patchBundle(input)
     report.environment += result.environment
     report.protocol += result.protocol
+    report.consoleMessage += result.consoleMessage
     if (result.code !== input) {
       report.files.push(path.relative(root, file).split(path.sep).join("/"))
       changes.push([file, result.code])

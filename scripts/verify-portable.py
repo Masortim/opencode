@@ -79,8 +79,8 @@ def verify(pkg):
         if not manifest.get(key) or not (pkg / manifest[key]).is_file():
             raise ValueError(f"Missing {key} executable")
     patches = manifest["patches"]
-    if patches.get("environment") != 1 or patches.get("protocol") != 1:
-        raise ValueError("Required portable desktop patches are missing")
+    if patches.get("environment") != 1 or patches.get("protocol") != 1 or patches.get("consoleMessage") != 1:
+        raise ValueError("Required portable environment, protocol, or console-message patches are missing")
     resources = (pkg / manifest["cli"]).parent
     if (resources / "app-update.yml").exists():
         raise ValueError("Desktop updater feed must not be present in a portable build")

@@ -110,6 +110,9 @@ class BuilderTests(unittest.TestCase):
         src = self.root / "src"
         (src / "out/main").mkdir(parents=True)
         (src / "out/main/index.js").write_bytes(JS)
+        logger = src / "node_modules/electron-log/src/main/initialize.js"
+        logger.parent.mkdir(parents=True)
+        logger.write_text('externalApi.onEveryWebContentsEvent("console-message",(event,level,message)=>logger.processMessage({data:[message],level:levels[level]}))')
         (src / "addon.node").write_bytes(b"native binary stays outside ASAR")
         file = self.root / "resources/app.asar"
         file.parent.mkdir()
@@ -120,6 +123,7 @@ class BuilderTests(unittest.TestCase):
         report = builder.patch_desktop(file.parent, self.root / "work")
         self.assertEqual(report["environment"], 1)
         self.assertEqual(report["protocol"], 1)
+        self.assertEqual(report["consoleMessage"], 1)
         self.assertEqual(native.read_bytes(), before)
         self.assertTrue(Asar(file).entries["addon.node"]["unpacked"])
 
@@ -145,7 +149,9 @@ class BuilderTests(unittest.TestCase):
     def test_full_offline_windows_assembly_zip_and_refuse_overwrite(self):
         repo = self.fixture_repo()
         asar = self.root / "fixture.asar"
-        make_asar(asar)
+        electron_log = b'''externalApi.onEveryWebContentsEvent("console-message", (event, level, message) => { logger.processMessage({ data: [message], level: levels[level], variables: { processType: "renderer" } }) })'''
+        make_asar(asar, {"out/main/index.js": JS,
+                         "node_modules/electron-log/src/main/initialize.js": electron_log})
         downloads = self.root / "downloads"
         downloads.mkdir()
         installer = downloads / builder.ASSET
@@ -173,8 +179,13 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(manifest["target"], "windows-x64")
         self.assertEqual(manifest["kind"], "desktop")
         self.assertEqual(manifest["patches"]["environment"], 1)
+        self.assertEqual(manifest["patches"]["consoleMessage"], 1)
         self.assertFalse((pkg / "bin/app/resources/app-update.yml").exists())
-        self.assertIn(b"__ocPortableRoot", Asar(pkg / "bin/app/resources/app.asar").read("out/main/index.js"))
+        patched_archive = Asar(pkg / "bin/app/resources/app.asar")
+        self.assertIn(b"__ocPortableRoot", patched_archive.read("out/main/index.js"))
+        patched_logger = patched_archive.read("node_modules/electron-log/src/main/initialize.js")
+        self.assertIn(b"level: levels[event.level]", patched_logger)
+        self.assertIn(b"data: [event.message]", patched_logger)
         self.assertFalse(list((pkg / "data").iterdir()))
         archive = pkg.with_suffix(".zip")
         self.assertTrue(archive.is_file())
