@@ -35,6 +35,24 @@ test("Windows: preserve portable paths through upstream environment merge/deleti
   assert.equal(registrations, 0)
 })
 
+test("Electron console-message callback uses the event object, not deprecated positional args", () => {
+  const input = `externalApi.onEveryWebContentsEvent("console-message",(event,level,message)=>{
+    logger.processMessage({data:[message],level:levels[level],variables:{processType:"renderer"}})
+  })`
+  const result = patchBundle(input)
+  assert.equal(result.consoleMessage, 1)
+  assert.match(result.code, /\(event\)=>/)
+  assert.match(result.code, /data:\[event\.message\]/)
+  assert.match(result.code, /level:levels\[event\.level\]/)
+  const messages = []
+  vm.runInNewContext(result.code, {
+    levels: ["debug", "info", "warn", "error"],
+    logger: { processMessage: (value) => messages.push(value) },
+    externalApi: { onEveryWebContentsEvent: (_name, callback) => callback({ level: 3, message: "test", lineNumber: 4, sourceId: "test.js" }) },
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(messages)), [{ data: ["test"], level: "error", variables: { processType: "renderer" } }])
+})
+
 test("minified/computed property names and unrelated Object.assign calls", () => {
   const input = 'let a=Object.assign({},x);Object["assign"](process["env"],{...b,"OPENCODE_CLIENT":"desktop"});p["setAsDefaultProtocolClient"]("opencode");'
   const result = patchBundle(input)
