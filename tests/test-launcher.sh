@@ -3,6 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
+TMP="$(cd "$TMP" && pwd -P)"  # macOS /var is a symlink; launchers use canonical paths.
 trap 'rm -rf "$TMP"' EXIT
 PKG="$TMP/Портативный OpenCode !"
 mkdir -p "$PKG/bin/app" "$TMP/caller" "$TMP/runtime"
