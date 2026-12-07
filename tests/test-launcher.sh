@@ -106,22 +106,6 @@ expect_status 1 "$PKG/run.sh"
 [ ! -e "$TMP/injected" ]
 printf 'CLI_ONLY=0\n' > "$PKG/portable.ini"
 for dir in data config cache state desktop session tmp workspace; do [ -d "$PKG/$dir" ] || exit 1; done
-printf '%s\n' '==> bundled Auto Free supervisor receives root, mode and unchanged application arguments'
-cp "$PKG/bin/opencode" "$PKG/bin/portable-free"
-printf 'bin/portable-free\n' > "$PKG/free-router.path"
-OUT="$("$PKG/run.sh" --cli 'two words' '')"
-check "ARG[0]=<$PKG>" "$OUT" 'supervisor portable root'
-check 'ARG[1]=<cli>' "$OUT" 'supervisor consumes CLI mode'
-check 'ARG[2]=<two words>' "$OUT" 'supervisor argument spaces'
-check 'ARG[3]=<>' "$OUT" 'supervisor empty argument'
-OUT="$("$PKG/run.sh" --serve)"
-check 'ARG[1]=<web>' "$OUT" 'no duplicated serve arguments before the supervisor'
-for pair in '--free-settings:settings' '--free-status:status' '--free-stop:stop'; do
-  OUT="$("$PKG/run.sh" "${pair%%:*}")"
-  check "ARG[1]=<${pair#*:}>" "$OUT" "supervisor ${pair#*:} mode"
-done
-expect_status 19 env STUB_EXIT=19 "$PKG/run.sh" --cli
-rm "$PKG/free-router.path"
 printf 'bin/../../outside\n' > "$PKG/cli.path"
 expect_status 1 "$PKG/run.sh" --cli
 printf '%s\n' '  ok: no config execution, traversal rejected, all runtime dirs created' '==> PASS'

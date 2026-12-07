@@ -12,15 +12,6 @@ function prepare(){
   Object.assign(process.env,{...shellEnv,OPENCODE_EXPERIMENTAL_ICON_DISCOVERY:"true",OPENCODE_CLIENT:"desktop"});
   if(app.isPackaged||process.env.OPENCODE_DESKTOP_DISABLE_PROTOCOL_REGISTRATION!=="1")app.setAsDefaultProtocolClient("opencode");
 }
-const probe=x(\`BackgroundService.probe\`)(function*(){const service=yield* P(takeSidecarProbe);return service;});
-function startService(){
-  const setup={file:"/portable/state/opencode/service.json",client:{Service:{
-    stop:(options)=>{events.push(["stop",options]);return Promise.resolve()},
-    ensure:(options)=>{events.push(["ensure",options]);return Promise.resolve("ready")}
-  }}};
-  const run=(version)=>setup.client.Service.ensure({version});
-  return run("2.4.5");
-}
 prepare();`
 
 for (const platform of ["linux", "darwin", "win32"]) {
@@ -33,8 +24,7 @@ for (const platform of ["linux", "darwin", "win32"]) {
       XDG_DATA_HOME: "/host/data", XDG_CONFIG_HOME: "/host/config", XDG_STATE_HOME: "/host/state",
       OPENCODE_DESKTOP_TEST_ROOT: "/wrong-root", PATH: "/host/bin",
     }
-    vm.runInNewContext(code, { process, shellEnv, x: () => (value) => value, events: [],
-      app: { isPackaged: true, setAsDefaultProtocolClient() { registrations++ } } })
+    vm.runInNewContext(code, { process, shellEnv, app: { isPackaged: true, setAsDefaultProtocolClient() { registrations++ } } })
     assert.equal(environment, 1)
     assert.equal(protocol, 1)
     for (const [key, dir] of Object.entries({ XDG_DATA_HOME: "data", XDG_CONFIG_HOME: "config", XDG_CACHE_HOME: "cache", XDG_STATE_HOME: "state", TMPDIR: "tmp" })) {
@@ -47,48 +37,13 @@ for (const platform of ["linux", "darwin", "win32"]) {
   })
 }
 
-test("portable desktop skips stale sidecar adoption and replaces only its local service with PTY handoff", async () => {
-  const process = { env: { OPENCODE_DESKTOP_TEST_ROOT: "/portable" } }
-  const events = []
-  const patched = patchBundle(source + String.fromCharCode(10) + ";globalThis.probeFixture=probe;globalThis.startServiceFixture=startService;")
-  assert.equal(patched.service_probe, 1)
-  assert.equal(patched.service_ensure, 1)
-  const context = { process, shellEnv: null, events, x: () => (value) => value,
-    app: { isPackaged: true, setAsDefaultProtocolClient() {} } }
-  vm.runInNewContext(patched.code, context)
-  const probed = context.probeFixture().next()
-  assert.equal(probed.done, true)
-  assert.equal(probed.value, undefined)
-  await context.startServiceFixture()
-  assert.deepEqual(JSON.parse(JSON.stringify(events)), [
-    ["stop", { file: "/portable/state/opencode/service.json", pty: "handoff" }],
-    ["ensure", { version: "2.4.5" }],
-  ])
-
-  const ordinaryEvents = []
-  const ordinary = { process: { env: {} }, shellEnv: null, events: ordinaryEvents,
-    x: () => (value) => value, app: { isPackaged: true, setAsDefaultProtocolClient() {} } }
-  vm.runInNewContext(patched.code, ordinary)
-  await ordinary.startServiceFixture()
-  assert.deepEqual(JSON.parse(JSON.stringify(ordinaryEvents)), [["ensure", { version: "2.4.5" }]])
-})
-
 test("preserve Linux short IPC alias across shell environment merge", () => {
   const process = { env: { OPENCODE_DESKTOP_TEST_ROOT: "/a/deeply/nested/portable", OPENCODE_PORTABLE_TMP: "/tmp/ocp.test/t" } }
-  vm.runInNewContext(patchBundle(source).code, { process, shellEnv: { TMPDIR: "/host/tmp", OPENCODE_PORTABLE_TMP: "/wrong" },
-    x: () => (value) => value, events: [], app: { isPackaged: true } })
+  vm.runInNewContext(patchBundle(source).code, { process, shellEnv: { TMPDIR: "/host/tmp", OPENCODE_PORTABLE_TMP: "/wrong" }, app: { isPackaged: true } })
   assert.equal(process.env.TMPDIR, "/tmp/ocp.test/t")
   assert.equal(process.env.TEMP, "/tmp/ocp.test/t")
   assert.equal(process.env.OPENCODE_PORTABLE_TMP, "/tmp/ocp.test/t")
   assert.equal(process.env.XDG_STATE_HOME, "/a/deeply/nested/portable/state")
-})
-
-test("keep the virtual free provider config through an overriding login shell", () => {
-  const content = '{"model":"portable-free/auto","providers":{"portable-free":{"settings":{"apiKey":"local-only"}}}}'
-  const process = { env: { OPENCODE_DESKTOP_TEST_ROOT: "/portable", OPENCODE_CONFIG_CONTENT: content } }
-  vm.runInNewContext(patchBundle(source).code, { process, shellEnv: { OPENCODE_CONFIG_CONTENT: '{"model":"paid/model"}' },
-    x: () => (value) => value, events: [], app: { isPackaged: true } })
-  assert.equal(process.env.OPENCODE_CONFIG_CONTENT, content)
 })
 
 test("minified/computed property names and unrelated Object.assign calls", () => {

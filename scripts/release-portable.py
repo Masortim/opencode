@@ -17,7 +17,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 MARKER = "<!-- opencode-portable-managed-release -->"
-FREE_MARKER = "<!-- opencode-portable-auto-free-v1 -->"
 TAG_RE = re.compile(r"portable-v\d+\.\d+\.\d+-r\d+-a\d+")
 ARCHIVES = (
     "opencode-portable-linux-x64.tar.gz",
@@ -61,8 +60,7 @@ def release(repo, tag):
 
 def notes(version, commit):
     return f"""{MARKER}
-{FREE_MARKER}
-# OpenCode Portable {version} + Auto Free
+# OpenCode Portable {version}
 
 Native Electron desktop builds assembled from the official `anomalyco/opencode` {version} release.
 Source commit: `{commit}`. Main branch is not modified by publishing this release.
@@ -74,42 +72,11 @@ Source commit: `{commit}`. Main branch is not modified by publishing this releas
 | macOS Apple Silicon | `opencode-portable-darwin-arm64.tar.gz` | `./run.command` |
 
 Each archive has a matching `.sha256` file. Node, Python and 7-Zip are **not** required to run.
-Use a writable folder; do not start the internal executable directly. Host project tools may be required.
+Use a writable folder; do not start the internal executable directly. Provider login/network and host project tools may be required.
 
-## Auto Free cloud routing
-On first desktop launch, a local settings page asks for your consent. Enable Auto Free, select providers and save.
-OpenCode uses the virtual **portable-free/auto** model, automatically ranking eligible free text/tool models and
-switching provider/model on pre-response transient errors, explicit model-specific schema/parameter incompatibility,
-or exhausted quotas. Per-API tool-choice, token-limit and reasoning-history requirements are respected without
-weakening tool schemas or forced choices. Unknown invalid requests and explicit content-policy rejections are not replayed.
-Safe model/status/reason diagnostics are shown in errors and `--free-status` (`lastError`); raw errors/prompts/keys are not logged.
-Reopen settings with
-`run.bat --free-settings` / `./run.sh --free-settings` / `./run.command --free-settings`.
-
-Providers: OpenCode public free models (no paid Zen key is sent), and OpenRouter zero-priced `:free` variants
-(optional key entered **locally**, never in a GitHub issue/chat). No keys are included in the download.
-Catalogues refresh every five minutes. Ranking is a configurable coding/reasoning/context/recency heuristic, not a benchmark.
-429 cooldowns apply to the whole provider, survive restarts and honor Retry-After. Explicit free usage-limit responses pause
-that provider for 24 hours; unavailable catalogue models cool for one hour. No key/account rotation, no paid fallback.
-**This is not unlimited API access:** if all eligible providers are unavailable, the request stops with an explanation.
-No automatic replay after content/tool-call output has started. Text + JSON function tools only in this release.
-
-Enabling routing allows conversation history, code and tool results to be sent to any selected provider during failover;
-review their privacy/retention terms before consenting. Keys are plaintext portable configuration (POSIX mode 0600;
-Windows folder/account ACLs still matter). Close OpenCode before moving its folder; `--free-stop` stops the package-local CLI service and routing helper.
-The router stops after about 20 idle seconds without launchers/requests; background tasks require an open portable launcher.
-The desktop refreshes its portable CLI background service from the current launch config (with PTY handoff); `--free-stop`
-stops that package-scoped service and router before moving the folder. Auto Free blocks ordinary other model providers
-and built-in cloud web-search via process-local policy, but is **not** a billing/OS sandbox for arbitrary plugins/tools,
-user/organization policy overrides, or explicit remote clients.
-
-Checks before publication: unit/integration tests on all three OSes; extract each actual archive;
-real CLI version and data paths; native helper self-test; actual CLI → router → mocked quota 429 → mocked model-specific 400 →
-free-provider SSE fixture + safe tool round trip; bundled web UI/JS and authenticated API; Electron process/profile smoke-test.
-On Linux, the packaged CLI must also complete one keyless request to the public OpenCode free-model service, read a random
-synthetic proof file through its real tool path and return the proof in its final answer. A failed/unavailable live check
-blocks publication and preserves the preceding release. Other provider responses and quota exhaustion remain **offline
-fixtures**; this does not test OpenRouter credentials or guarantee future third-party availability. No paid model call is made.
+Checks before publication: unit/integration tests on all three OSes; extract the actual archive;
+real CLI version and data paths; bundled web UI/JS and authenticated API; Electron process/profile smoke-test (Xvfb on Linux).
+No paid provider/model call was made as part of verification.
 
 Configuration, sessions, databases, cache and Electron profile stay next to the application.
 This is not an OS sandbox: Git/SSH, plugins, projects and OS keychains are not virtualized.
@@ -118,8 +85,6 @@ Linux may create a temporary private IPC symlink in the OS runtime directory for
 the socket/files are still stored in the portable folder. macOS is ad-hoc re-signed after the portable patches, not upstream-notarized.
 
 Automatic executable updates and `opencode:` system protocol registration are disabled.
-An upstream watcher checks stable releases every six hours on the default branch and rebuilds compatible versions with Auto Free;
-failed/incompatible builds leave the working published release intact. Extracted copies do not self-update.
 See `BUILD.json` inside each archive for hashes, provenance and patch details; see the repository README for build/update instructions.
 Previous **automation-managed portable releases** are removed only after this release is complete and published.
 """
@@ -180,19 +145,12 @@ def publish(repo, tag):
         raise ValueError("Incomplete release: all three native archives and verified checksums are required")
     if not current["draft"]:
         raise ValueError("Release is already published; refusing an unexpected re-publication")
-    previous = api(repo, "releases?per_page=100")
-    version = tuple(map(int, re.search(r"portable-v(\d+)\.(\d+)\.(\d+)-", tag).groups()))
-    for old in previous:
-        if not old.get("draft") and TAG_RE.fullmatch(old["tag_name"]) and MARKER in (old.get("body") or ""):
-            old_version = tuple(map(int, re.search(r"portable-v(\d+)\.(\d+)\.(\d+)-", old["tag_name"]).groups()))
-            if old_version > version or old["created_at"] > current["created_at"]:
-                raise ValueError("Refusing to replace a newer published upstream version/build with a stale build")
     published = api(repo, f"releases/{current['id']}", "PATCH", {"draft": False, "prerelease": False, "make_latest": "true"})
     if published["draft"] or published["tag_name"] != tag:
         raise ValueError("Release publication was not confirmed; old releases will not be deleted")
     print(f"Published: {published['html_url']}")
     # Prune ONLY our own earlier releases/drafts, never unrelated or newer releases.
-    for old in previous:
+    for old in api(repo, "releases?per_page=100"):
         old_tag = old["tag_name"]
         if (old_tag != tag and TAG_RE.fullmatch(old_tag) and MARKER in (old.get("body") or "")
                 and old["created_at"] <= current["created_at"]):
@@ -206,8 +164,7 @@ def publish(repo, tag):
 def abort(repo, tag):
     current = release(repo, tag)
     if current["draft"]:
-        # Draft releases do not yet have a Git ref; --cleanup-tag makes gh report 422 after deletion.
-        command("release", "delete", tag, "--repo", repo, "--yes")
+        command("release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag")
         print(f"Removed incomplete draft {tag}; published releases were not touched.")
 
 

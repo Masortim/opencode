@@ -282,20 +282,6 @@ def install_web(asset: Path, pkg: Path, os_name: str, work: Path) -> str:
     return dest.relative_to(pkg).as_posix()
 
 
-def build_free_router(pkg: Path, os_name: str, arch: str) -> dict:
-    executable = pkg / "bin" / ("portable-free.exe" if os_name == "windows" else "portable-free")
-    result = subprocess.run(["node", str(ROOT / "packaging/build-router.mjs"), f"--output={executable}",
-                             f"--os={os_name}", f"--arch={arch}"], text=True, capture_output=True)
-    if result.returncode:
-        raise ValueError(f"Portable free router build failed: {result.stderr.strip()}")
-    report = json.loads(result.stdout)
-    if (report.get("executable") != executable.relative_to(pkg).as_posix()
-            or report.get("sha256") != digest(executable) or report.get("offline_self_test") is not True):
-        raise ValueError("Free router build/hash/self-test was not confirmed")
-    (pkg / "free-router.path").write_text(report["executable"] + "\n", encoding="ascii")
-    return report
-
-
 def archive_package(pkg: Path, output: Path, kind: str) -> Path:
     if kind == "zip":
         archive = output / (pkg.name + ".zip")
@@ -335,8 +321,6 @@ def build(args) -> Path:
     if dest.exists() or (not args.no_archive and (output / f"{name}.{fmt}").exists()):
         raise ValueError(f"Refusing to overwrite {dest} or its archive (it may contain user data). Use a new --output.")
     tool = None
-    if not shutil.which("node") or not (ROOT / "node_modules/esbuild").is_dir():
-        raise ValueError("Assembly requires native Node 22.22.3 and `npm ci --ignore-scripts` first (bundled free-router runtime)")
     if not web:
         if not (ROOT / "node_modules/acorn").is_dir() or not shutil.which("node"):
             raise ValueError("Native assembly requires Node 22.12+ and `npm ci` in the repository first")
@@ -363,7 +347,6 @@ def build(args) -> Path:
             cli_path = install_web(asset, pkg, args.os, work)
         else:
             desktop_path, cli_path, patches = install_native(asset, pkg, args.os, args.arch, work, tool)
-        free_router = build_free_router(pkg, args.os, args.arch)
         for file in ("run.sh", "run.command", "run.bat", "run.ps1", "portable.ini", "README.txt"):
             shutil.copy2(ROOT / "portable" / file, pkg / file)
         for file in ("run.sh", "run.command"):
@@ -379,8 +362,7 @@ def build(args) -> Path:
             (pkg / "desktop.path").write_text(desktop_path + "\n", encoding="ascii")
         manifest = {"upstream": lock["repository"], "version": version, "target": target, "kind": kind,
                     "source": args.source, "asset": entry["url"], "asset_checksum": expected,
-                    "cli": cli_path, "desktop": desktop_path, "patches": patches, "free_router": free_router,
-                    "upstream_lock_sha256": digest(ROOT / "packaging/upstream-lock.json")}
+                    "cli": cli_path, "desktop": desktop_path, "patches": patches}
         (pkg / "BUILD.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         # Never mix a new application build with an old profile, cached binary, or smoke-test database.
         pkg.rename(dest)

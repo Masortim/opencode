@@ -24,16 +24,12 @@ case "${1:-}" in
   --cli) MODE=cli; shift ;;
   --serve) MODE=web; shift ;;
   --desktop) MODE=desktop; shift ;;
-  --free-settings) MODE=settings; shift ;;
-  --free-status) MODE=status; shift ;;
-  --free-stop) MODE=stop; shift ;;
   --help-portable)
     printf '%s\n' 'Usage: run.sh [--desktop | --cli | --serve] [application arguments...]' \
-      'Desktop is the default; --serve is an explicit browser-only mode.' \
-      '--free-settings: configure free routing; --free-status: inspect the pool; --free-stop: stop its helper.'
+      'Desktop is the default; --serve is an explicit browser-only mode.'
     exit 0 ;;
 esac
-case "$MODE" in desktop|cli|web|settings|status|stop) ;; *) fail 'Invalid portable.kind (expected desktop or web)' ;; esac
+case "$MODE" in desktop|cli|web) ;; *) fail 'Invalid portable.kind (expected desktop or web)' ;; esac
 
 # Retain the caller working directory, HOME, SSH keys, DISPLAY and system XDG_RUNTIME_DIR.
 # In particular, do not give Wayland/DBus a fake runtime directory.
@@ -61,18 +57,9 @@ read_app_path() {
   printf '%s' "$ROOT/$relative"
 }
 
-HELPER=""
-if [ -f "$ROOT/free-router.path" ]; then HELPER="$(read_app_path free-router.path)"; fi
-case "$MODE" in
-  settings|status|stop)
-    [ -n "$HELPER" ] || fail 'This legacy package has no Auto Free helper; download a current release'
-    exec "$HELPER" "$ROOT" "$MODE" "$@" ;;
-esac
-
 if [ "$MODE" = desktop ]; then
   [ -f "$ROOT/desktop.path" ] || fail 'No Electron desktop bundled. Use --serve explicitly, or build --source github.'
   DESKTOP="$(read_app_path desktop.path)"
-  if [ -n "$HELPER" ]; then DESKTOP="$HELPER"; set -- "$ROOT" desktop "$@"; fi
   # Linux AF_UNIX addresses are limited to 108 bytes. Chromium adds scoped_dir.../SingletonSocket
   # under TMPDIR, so deeply nested portable folders need a short pathname to the SAME local tmp.
   # Only a private directory + symlink lives in the OS runtime area; all actual files stay in ROOT/tmp.
@@ -97,7 +84,6 @@ if [ "$MODE" = desktop ]; then
   exec "$DESKTOP" "$@"
 fi
 CLI="$(read_app_path cli.path)"
-if [ -n "$HELPER" ]; then exec "$HELPER" "$ROOT" "$MODE" "$@"; fi
 if [ "$MODE" = cli ]; then exec "$CLI" "$@"; fi
 
 PORT="${OPENCODE_PORT:-0}"
