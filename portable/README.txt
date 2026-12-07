@@ -53,9 +53,10 @@ choice, token-limit and reasoning-history requirements are respected. No-op defa
 may be omitted, but tool schemas, optional arguments, strict=true and forced tool
 choice are NEVER weakened to fit a model. Known incompatible models are skipped.
 Unknown request/schema errors and explicit content-policy rejections are NOT replayed.
-401/402/403/429 cool down the WHOLE provider; Retry-After/reset is honored;
-explicit daily quota exhaustion without reset waits until next UTC midnight.
-Cooldowns survive restarts. No key/account cycling or quota bypass.
+401/402/403/429 cool down the WHOLE provider; Retry-After/reset is honored.
+Explicit daily quota without reset waits until next UTC midnight; generic "usage
+limit reached" waits 24 hours. A model explicitly marked unavailable is cooled for
+one hour. Cooldowns survive restarts. No key/account cycling or quota bypass.
 No eligible free model: stop with an explanation, never use a paid model.
 --free-status/settings show lastError: provider, model, HTTP status, safe category,
 known code/parameter. Raw provider errors can echo prompts/keys and are NOT logged
