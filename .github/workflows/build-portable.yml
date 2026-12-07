@@ -27,7 +27,7 @@ jobs:
           python-version: "3.12"
       - run: npm ci --ignore-scripts --no-fund
       - run: node --test tests/patch-desktop.test.mjs
-      - run: python -m unittest discover -s tests -p "test_*.py"
+      - run: python scripts/ci-run.py python -m unittest discover -s tests -p "test_*.py"
       - if: runner.os != 'Windows'
         run: bash tests/test-launcher.sh
 
@@ -52,7 +52,7 @@ jobs:
           python-version: "3.12"
       - run: npm ci --ignore-scripts --no-fund
       - name: Build native desktop (no browser fallback)
-        run: python packaging/build-portable.py --source github
+        run: python scripts/ci-run.py python packaging/build-portable.py --source github
       - name: Extract the actual distributable into a disposable test folder
         id: package
         run: |
@@ -67,10 +67,10 @@ jobs:
           PY
       - if: runner.os == 'Linux'
         name: CLI, authenticated web API and real Electron/Xvfb smoke-test
-        run: xvfb-run -a python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
+        run: python scripts/ci-run.py xvfb-run -a python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
       - if: runner.os != 'Linux'
         name: CLI, authenticated web API and real Electron smoke-test
-        run: python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
+        run: python scripts/ci-run.py python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package.outputs.name }}
