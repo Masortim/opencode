@@ -1,7 +1,7 @@
 // Offline fixtures compiled into the helper so native CI can test the exact shipped executable.
 // They are reachable only by the explicit diagnostic switches; normal requests use fixed HTTPS hosts.
 import assert from "node:assert/strict"
-import { mkdtemp, mkdir, rm, readFile } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, readFile, writeFile } from "node:fs/promises"
 import path from "node:path"
 import os from "node:os"
 import { startRouter } from "./router.mjs"
@@ -17,9 +17,16 @@ export function fixtures() {
     ] },
     opencode: { opencode: { models: {
       "fixture-free": { type: "chat", name: "Fixture Free", cost: { text: { input: { price: 0 }, output: { price: 0 } } }, capabilities: { tools: { supported: true } },
-        modalities: { input: ["text"], output: ["text"] }, limit: { context: 262144, output: 8192 }, api: { "chat-completions": { base_url: SOURCES.opencode.base } } },
+        modalities: { input: ["text"], output: ["text"] }, limit: { context: 262144, output: 8192 }, api: { "chat-completions": { base_url: SOURCES.opencode.base,
+          compatibility: { reasoning_field: "reasoning_content", max_tokens_field: "max_completion_tokens", stream_usage: false },
+          capabilities: { tools: { strict: false, choice: ["auto"] } } } } },
     } } },
   }
+}
+export function compatibilityFixtures() {
+  const samples = fixtures()
+  samples.opencode.opencode.models["schema-limited-free"] = structuredClone(samples.opencode.opencode.models["fixture-free"])
+  return samples
 }
 export function textResponse(stream = false, content = "PORTABLE_FREE_OK", delta) {
   const choice = { index: 0, finish_reason: delta ? "tool_calls" : "stop", ...(stream ? { delta: delta || { content } } : { message: { role: "assistant", content } }) }
@@ -29,10 +36,10 @@ export function textResponse(stream = false, content = "PORTABLE_FREE_OK", delta
 
 export async function selfTest(cli) {
   const root = await mkdtemp(path.join(os.tmpdir(), "portable-free-test-"))
-  const samples = fixtures(); const sent = []
+  const samples = compatibilityFixtures(); const sent = []
   let router
   try {
-    router = await startRouter({ root, config: { version: 1, enabled: true, providers: { opencode: true, openrouter: true }, openrouterKey: "fixture-key-not-real", preferred: ["openrouter/fixture/coder:free"] },
+    router = await startRouter({ root, config: { version: 1, enabled: true, providers: { opencode: true, openrouter: true }, openrouterKey: "fixture-key-not-real", preferred: ["openrouter/fixture/coder:free", "opencode/schema-limited-free", "opencode/fixture-free"] },
       env: {}, fetchImpl: async (url, options = {}) => {
         if (url === SOURCES.openrouter.catalogue) return Response.json(samples.openrouter)
         if (url === SOURCES.opencode.catalogue) return Response.json(samples.opencode)
@@ -44,10 +51,22 @@ export async function selfTest(cli) {
           return Response.json({ error: { message: "Free daily quota exhausted" } }, { status: 429 })
         }
         assert.equal(url, SOURCES.opencode.base + "/chat/completions")
-        assert.equal(request.model, "fixture-free")
         assert.equal(options.headers.authorization, "Bearer public")
-        if (request.tools?.some((tool) => tool.function?.name === "fixture_tool") && !request.messages.some((m) => m.role === "tool")) {
-          return textResponse(true, "", { role: "assistant", tool_calls: [{ index: 0, id: "fixture-call", type: "function", function: { name: "fixture_tool", arguments: '{"value":1}' } }] })
+        if (request.model === "schema-limited-free") return Response.json({ error: { code: "invalid_function_parameters", param: "tools", message: "Unsupported JSON schema keyword for this model's function tools" } }, { status: 400 })
+        assert.equal(request.model, "fixture-free")
+        assert.equal(request.max_tokens, undefined)
+        assert.equal(request.max_completion_tokens, 8192)
+        assert.equal(request.stream_options, undefined)
+        assert.ok((request.tools || []).every((tool) => tool.function.strict === undefined))
+        assert.ok(request.messages.filter((m) => m.role === "assistant").every((m) => typeof m.reasoning_content === "string"))
+        if (cli) {
+          assert.match(options.headers["user-agent"], /opencode.*portable-auto-free/i)
+          assert.ok(options.headers["x-opencode-session"], "The real OpenCode conversation identity was dropped")
+        }
+        const tool = cli ? "glob" : "fixture_tool"
+        if (request.stream && request.tools?.some((item) => item.function.name === tool) && !request.messages.some((m) => m.role === "tool")) {
+          const args = cli ? '{"pattern":"*.fixture"}' : '{"value":1}'
+          return textResponse(true, "", { role: "assistant", tool_calls: [{ index: 0, id: "fixture-call", type: "function", function: { name: tool, arguments: args } }] })
         }
         return textResponse(request.stream)
       } })
@@ -55,6 +74,7 @@ export async function selfTest(cli) {
     const ask = (body) => fetch(router.baseURL + "/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "auto", ...body }) })
     if (cli) {
       for (const dir of ["data", "config", "cache", "state", "tmp"]) await mkdir(path.join(root, dir), { recursive: true })
+      await writeFile(path.join(root, "portable-free.fixture"), "Offline tool-cycle fixture, not a provider response.\n")
       const { spawn } = await import("node:child_process")
       const env = { ...process.env, HOME: root, USERPROFILE: root, OPENCODE_CONFIG_CONTENT: openCodeConfig(router.baseURL, router.token), OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DESKTOP_TEST_ROOT: root,
         XDG_DATA_HOME: path.join(root, "data"), XDG_CONFIG_HOME: path.join(root, "config"), XDG_CACHE_HOME: path.join(root, "cache"), XDG_STATE_HOME: path.join(root, "state"), TMPDIR: path.join(root, "tmp"), TMP: path.join(root, "tmp"), TEMP: path.join(root, "tmp") }
@@ -69,9 +89,9 @@ export async function selfTest(cli) {
       })
       assert.equal(result.code, 0, result.output)
       assert.match(result.output, /PORTABLE_FREE_OK/, result.output)
-      assert.ok(sent.length >= 2, "Real CLI did not call the router and fail over")
+      assert.ok(sent.some((item) => item.request.messages.some((m) => m.role === "tool")), "Real CLI did not execute and replay the safe glob fixture tool")
     } else {
-      let response = await ask({ messages: [{ role: "user", content: "fixture" }] })
+      let response = await ask({ messages: [{ role: "user", content: "fixture" }], tools: [{ type: "function", function: { name: "fixture_tool", strict: false, parameters: { type: "object", properties: { value: { type: "number" } } } } }] })
       assert.equal(response.status, 200)
       assert.equal((await response.json()).choices[0].message.content, "PORTABLE_FREE_OK")
       response = await ask({ stream: true, messages: [{ role: "user", content: "fixture tool" }], tools: [{ type: "function", function: { name: "fixture_tool", parameters: { type: "object", properties: { value: { type: "number" } } } } }] })
@@ -82,7 +102,9 @@ export async function selfTest(cli) {
     assert.equal(sent.filter((item) => item.url.startsWith(SOURCES.openrouter.base + "/chat")).length, 1, "Do not cycle models to bypass an account-wide 429")
     const state = JSON.parse(await readFile(path.join(root, "state/portable-free-router.json"), "utf8"))
     assert.ok(state.providers.openrouter.until > Date.now())
-    console.log(JSON.stringify({ test: cli ? "real-cli-auto-free-failover" : "portable-free-selftest", passed: true, node: process.versions.node, arch: process.arch, platform: process.platform }))
+    assert.equal(sent.filter((item) => item.request.model === "schema-limited-free").length, 1, "Do not abort or repeatedly hit a schema-incompatible model")
+    assert.equal(state.models["opencode/schema-limited-free"].reason, "HTTP 400 model_incompatible")
+    console.log(JSON.stringify({ test: cli ? "real-cli-auto-free-failover" : "portable-free-selftest", passed: true, compatibility400: true, toolCycle: true, node: process.versions.node, arch: process.arch, platform: process.platform }))
   } finally {
     await router?.close()
     await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(() => {})

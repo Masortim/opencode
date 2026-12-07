@@ -79,7 +79,11 @@ Use a writable folder; do not start the internal executable directly. Host proje
 ## Auto Free cloud routing
 On first desktop launch, a local settings page asks for your consent. Enable Auto Free, select providers and save.
 OpenCode uses the virtual **portable-free/auto** model, automatically ranking eligible free text/tool models and
-switching provider/model on pre-response transient errors or exhausted quotas. Reopen settings with
+switching provider/model on pre-response transient errors, explicit model-specific schema/parameter incompatibility,
+or exhausted quotas. Per-API tool-choice, token-limit and reasoning-history requirements are respected without
+weakening tool schemas or forced choices. Unknown invalid requests and explicit content-policy rejections are not replayed.
+Safe model/status/reason diagnostics are shown in errors and `--free-status` (`lastError`); raw errors/prompts/keys are not logged.
+Reopen settings with
 `run.bat --free-settings` / `./run.sh --free-settings` / `./run.command --free-settings`.
 
 Providers: OpenCode public free models (no paid Zen key is sent), and OpenRouter zero-priced `:free` variants
@@ -97,7 +101,8 @@ Auto Free blocks ordinary other model providers and built-in cloud web-search vi
 a billing/OS sandbox for arbitrary plugins/tools, user/organization policy overrides, or explicit remote clients.
 
 Checks before publication: unit/integration tests on all three OSes; extract the actual archive;
-real CLI version and data paths; live public catalogue metadata (no generation); native helper self-test; real OpenCode CLI → router → mocked 429 → mocked free-provider SSE response;
+real CLI version and data paths; live public catalogue metadata (no generation); native helper self-test;
+real OpenCode CLI → router → mocked 429 → mocked model-specific 400 → free-provider SSE fixture + actual safe glob-tool round trip;
 bundled web UI/JS and authenticated API; Electron process/profile smoke-test (Xvfb on Linux).
 Model responses and quota exhaustion are **offline fixtures**, not authenticated cloud quota tests. No paid model call was made.
 

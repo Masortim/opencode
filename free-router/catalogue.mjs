@@ -1,4 +1,6 @@
 // Public metadata only. Never infer "free" from missing prices, a trial, or a paid model's name.
+import { adaptRequest } from "./protocol.mjs"
+
 export const SOURCES = Object.freeze({
   openrouter: { catalogue: "https://openrouter.ai/api/v1/models", base: "https://openrouter.ai/api/v1", env: "OPENROUTER_API_KEY" },
   opencode: { catalogue: "https://models.opencode.ai/experimental/v2.0/api.json?type=chat", base: "https://opencode.ai/inference/openai/v1" },
@@ -29,14 +31,24 @@ export function normalizeCatalogue(provider, body) {
     if (!m.architecture?.output_modalities?.includes("text")) return []
     return [{ provider, id: m.id, name: String(m.name || m.id), context: Number(m.context_length),
       output: Number(m.top_provider?.max_completion_tokens || 8192), reasoning: m.supported_parameters.includes("reasoning"),
-      released: Number(m.created || 0) * 1000, input: m.architecture.input_modalities || ["text"] }]
+      released: Number(m.created || 0) * 1000, input: m.architecture.input_modalities || ["text"],
+      parameters: m.supported_parameters.filter((value) => typeof value === "string") }]
   }).filter(usable)
   if (provider === "opencode") return Object.entries(body?.opencode?.models || {}).flatMap(([id, m]) => {
-    if (!m.modalities?.output?.includes("text") || !id.endsWith("-free") || m.type && m.type !== "chat" || !zenFree(m.cost) || m.capabilities?.tools?.supported !== true) return []
-    if (m.api?.["chat-completions"]?.base_url?.replace(/\/$/, "") !== SOURCES.opencode.base) return []
+    const api = m.api?.["chat-completions"]
+    if (!m.modalities?.output?.includes("text") || !id.endsWith("-free") || m.type && m.type !== "chat" || !zenFree(m.cost) || m.capabilities?.tools?.supported !== true || api?.capabilities?.tools?.supported === false) return []
+    if (api?.base_url?.replace(/\/$/, "") !== SOURCES.opencode.base) return []
+    const capabilities = {}; const compatibility = {}
+    const tools = api.capabilities?.tools || {}
+    for (const [key, value] of Object.entries({ strictTools: tools.strict, parallelTools: tools.parallel, temperature: api.capabilities?.temperature ?? m.capabilities?.temperature, top_p: api.capabilities?.top_p ?? m.capabilities?.top_p })) if (typeof value === "boolean") capabilities[key] = value
+    if (Array.isArray(tools.choice)) capabilities.toolChoice = tools.choice.filter((value) => ["auto", "none", "required", "tool"].includes(value))
+    if (["max_tokens", "max_completion_tokens"].includes(api.compatibility?.max_tokens_field)) compatibility.maxTokensField = api.compatibility.max_tokens_field
+    if (["reasoning_content", "reasoning", "reasoning_text"].includes(api.compatibility?.reasoning_field)) compatibility.reasoningField = api.compatibility.reasoning_field
+    const streamUsage = api.compatibility?.stream_usage ?? api.capabilities?.stream_usage
+    if (typeof streamUsage === "boolean") compatibility.streamUsage = streamUsage
     return [{ provider, id, name: String(m.name || id), context: Number(m.limit?.context), output: Number(m.limit?.output || 8192),
       reasoning: m.capabilities?.reasoning?.supported === true, released: Date.parse(m.release_date) || 0,
-      input: m.modalities?.input || ["text"] }]
+      input: m.modalities?.input || ["text"], capabilities, compatibility }]
   }).filter(usable)
   throw new Error("Unknown free provider")
 }
@@ -66,16 +78,12 @@ export async function readJSON(response, maxBytes) {
   return JSON.parse(await readText(response, maxBytes))
 }
 
-export function requestFor(candidate, request, config, env = process.env) {
+export function requestFor(candidate, request, config, env = process.env, clientHeaders = {}) {
   const source = Object.hasOwn(SOURCES, candidate.provider) && SOURCES[candidate.provider]
   if (!source || !candidate.id?.endsWith(candidate.provider === "openrouter" ? ":free" : "-free")) throw new Error("Unknown/non-free provider model")
   // Only protocol fields needed for ordinary text/tool conversations. No client-supplied
   // routing, BYOK, plugins, web search, paid tools, endpoints or account credentials.
-  const fields = ["messages", "tools", "tool_choice", "parallel_tool_calls", "stream", "temperature", "top_p", "stop", "seed"]
-  const body = Object.fromEntries(fields.filter((k) => request[k] !== undefined).map((k) => [k, request[k]]))
-  body.model = candidate.id
-  body.max_tokens = Math.min(request.max_tokens || request.max_completion_tokens || 8192, candidate.output, 8192)
-  if (body.stream) body.stream_options = { include_usage: true }
+  const body = adaptRequest(candidate, request)
   const headers = { "content-type": "application/json" }
   if (candidate.provider === "openrouter") {
     const key = config.openrouterKey || env.OPENROUTER_API_KEY
@@ -86,6 +94,11 @@ export function requestFor(candidate, request, config, env = process.env) {
   } else {
     // Never read/send a user's paid Zen key: the public identity cannot spend their balance.
     headers.authorization = "Bearer public"
+    // Preserve the actual OpenCode client's identity and conversation affinity through
+    // the local proxy. Never forward arbitrary headers, cookies or local authorization.
+    const agent = clientHeaders["user-agent"]
+    headers["user-agent"] = typeof agent === "string" && /^opencode\//i.test(agent) && /^[\x20-\x7e]{1,200}$/.test(agent) ? agent + " portable-auto-free/1" : "OpenCode-Portable-Auto-Free/1"
+    for (const key of ["x-opencode-session", "x-opencode-client"]) if (typeof clientHeaders[key] === "string" && /^[\w.:-]{1,160}$/.test(clientHeaders[key])) headers[key] = clientHeaders[key]
   }
   return { url: source.base + "/chat/completions", headers, body }
 }
