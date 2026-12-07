@@ -6,11 +6,17 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Serialize publications so an older build cannot replace/delete a newer release.
+concurrency:
+  group: portable-desktop-${{ github.repository }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
   test:
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -31,12 +37,43 @@ jobs:
       - if: runner.os != 'Windows'
         run: bash tests/test-launcher.sh
 
-  desktop:
+  prepare:
     needs: test
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Create unpublished staging release (no Actions artifact storage)
+        if: github.event_name != 'pull_request'
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-run.py python scripts/release-portable.py prepare
+
+  desktop:
+    needs: [test, prepare]
+    timeout-minutes: 20
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-22.04, windows-latest, macos-latest]
+        include:
+          - runner: ubuntu-22.04
+            os: linux
+            arch: x64
+          - runner: windows-latest
+            os: windows
+            arch: x64
+          - runner: macos-latest
+            os: darwin
+            arch: arm64
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -52,7 +89,7 @@ jobs:
           python-version: "3.12"
       - run: npm ci --ignore-scripts --no-fund
       - name: Build native desktop (no browser fallback)
-        run: python scripts/ci-run.py python packaging/build-portable.py --source github
+        run: python scripts/ci-run.py python packaging/build-portable.py --source github --os ${{ matrix.os }} --arch ${{ matrix.arch }}
       - name: Extract the actual distributable into a disposable test folder
         id: package
         run: |
@@ -63,7 +100,7 @@ jobs:
           shutil.unpack_archive(str(archives[0]), 'dist/verify')
           package = next(pathlib.Path('dist/verify').glob('opencode-portable-*'))
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-              out.write(f'path={package.as_posix()}\nname={package.name}\n')
+              out.write(f'path={package.as_posix()}\n')
           PY
       - if: runner.os == 'Linux'
         name: CLI, authenticated web API and real Electron/Xvfb smoke-test
@@ -71,12 +108,40 @@ jobs:
       - if: runner.os != 'Linux'
         name: CLI, authenticated web API and real Electron smoke-test
         run: python scripts/ci-run.py python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
-      - uses: actions/upload-artifact@v4
+      - name: Upload verified files to the draft Release and verify GitHub digests
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-run.py python scripts/release-portable.py upload --tag "${{ needs.prepare.outputs.tag }}"
+
+  publish:
+    needs: [prepare, desktop]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          name: ${{ steps.package.outputs.name }}
-          path: |
-            dist/opencode-portable-*.tar.gz
-            dist/opencode-portable-*.zip
-            dist/opencode-portable-*.sha256
-          if-no-files-found: error
-          retention-days: 14
+          python-version: "3.12"
+      - name: Publish complete release, then delete older managed portable releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-run.py python scripts/release-portable.py publish --tag "${{ needs.prepare.outputs.tag }}"
+
+  cleanup:
+    needs: [prepare, desktop, publish]
+    if: ${{ always() && needs.prepare.outputs.tag != '' && needs.publish.result != 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Remove failed draft only; never remove the published working version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-run.py python scripts/release-portable.py abort --tag "${{ needs.prepare.outputs.tag }}"

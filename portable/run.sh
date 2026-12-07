@@ -43,6 +43,7 @@ export OPENCODE_DESKTOP_TEST_ROOT="$ROOT"
 export TMPDIR="$ROOT/tmp" TMP="$ROOT/tmp" TEMP="$ROOT/tmp"
 # This is the actual v2.4.5 CLI variable (AUTOUPDATE, not AUTO_UPDATE).
 export OPENCODE_DISABLE_AUTOUPDATE=1
+export OPENCODE_PORTABLE_TMP="$ROOT/tmp"
 # Test-onboarding intentionally uses a random profile; it is incompatible with portable mode.
 unset OPENCODE_TEST_ONBOARDING OPENCODE_DESKTOP_USER_DATA
 
@@ -59,6 +60,26 @@ read_app_path() {
 if [ "$MODE" = desktop ]; then
   [ -f "$ROOT/desktop.path" ] || fail 'No Electron desktop bundled. Use --serve explicitly, or build --source github.'
   DESKTOP="$(read_app_path desktop.path)"
+  # Linux AF_UNIX addresses are limited to 108 bytes. Chromium adds scoped_dir.../SingletonSocket
+  # under TMPDIR, so deeply nested portable folders need a short pathname to the SAME local tmp.
+  # Only a private directory + symlink lives in the OS runtime area; all actual files stay in ROOT/tmp.
+  if [ "$(uname -s)" = Linux ] && [ "$(printf '%s' "$TMPDIR" | wc -c)" -gt 60 ]; then
+    SHORT_PARENT="${XDG_RUNTIME_DIR:-/tmp}"
+    if [ ! -w "$SHORT_PARENT" ] || [ "$(printf '%s' "$SHORT_PARENT" | wc -c)" -gt 35 ]; then SHORT_PARENT=/tmp; fi
+    SHORT_DIR="$(mktemp -d "$SHORT_PARENT/ocp.XXXXXXXX")" || fail 'Cannot create a short IPC path'
+    cleanup_ipc() { rm -f "$SHORT_DIR/t"; rmdir "$SHORT_DIR" 2>/dev/null || true; }
+    trap cleanup_ipc EXIT
+    ln -s "$ROOT/tmp" "$SHORT_DIR/t"
+    export TMPDIR="$SHORT_DIR/t" TMP="$SHORT_DIR/t" TEMP="$SHORT_DIR/t" OPENCODE_PORTABLE_TMP="$SHORT_DIR/t"
+    "$DESKTOP" "$@" &
+    APP_PID=$!
+    trap 'kill -TERM "$APP_PID" 2>/dev/null || true' INT TERM HUP
+    STATUS=0
+    wait "$APP_PID" || STATUS=$?
+    # A signal can interrupt wait before the child exits. Reap it before removing the IPC alias.
+    if kill -0 "$APP_PID" 2>/dev/null; then wait "$APP_PID" || STATUS=$?; fi
+    exit "$STATUS"
+  fi
   # Do not silently retry with --no-sandbox or hide Electron's diagnostics.
   exec "$DESKTOP" "$@"
 fi

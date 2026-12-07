@@ -37,6 +37,15 @@ for (const platform of ["linux", "darwin", "win32"]) {
   })
 }
 
+test("preserve Linux short IPC alias across shell environment merge", () => {
+  const process = { env: { OPENCODE_DESKTOP_TEST_ROOT: "/a/deeply/nested/portable", OPENCODE_PORTABLE_TMP: "/tmp/ocp.test/t" } }
+  vm.runInNewContext(patchBundle(source).code, { process, shellEnv: { TMPDIR: "/host/tmp", OPENCODE_PORTABLE_TMP: "/wrong" }, app: { isPackaged: true } })
+  assert.equal(process.env.TMPDIR, "/tmp/ocp.test/t")
+  assert.equal(process.env.TEMP, "/tmp/ocp.test/t")
+  assert.equal(process.env.OPENCODE_PORTABLE_TMP, "/tmp/ocp.test/t")
+  assert.equal(process.env.XDG_STATE_HOME, "/a/deeply/nested/portable/state")
+})
+
 test("minified/computed property names and unrelated Object.assign calls", () => {
   const input = 'let a=Object.assign({},x);Object["assign"](process["env"],{...b,"OPENCODE_CLIENT":"desktop"});p["setAsDefaultProtocolClient"]("opencode");'
   const result = patchBundle(input)

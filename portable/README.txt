@@ -39,6 +39,9 @@ computer/account may require signing in again. Use a matching OS/architecture
 build; a Windows package does not run on Linux or macOS.
 Linux needs normal Electron system libraries, a graphical session and support
 for Chromium's sandbox. No FUSE required. The launcher never disables sandbox.
+For long Linux folder names, a short private IPC symlink is temporarily created
+in the OS runtime directory and removed on exit; socket/temp files still live
+inside this folder's tmp/. A forced kill may leave the alias until OS cleanup.
 On macOS the portable patch is ad-hoc re-signed, not upstream-notarized; approve
 a trusted build using the normal macOS security UI if required.
 AI features require provider configuration/login and network access. Git and

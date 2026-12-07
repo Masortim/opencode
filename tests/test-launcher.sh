@@ -19,6 +19,7 @@ for name in XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME OPENCODE
 done
 printf 'PWD=%s\n' "$PWD"
 printf 'EXECUTABLE=%s\n' "$0"
+printf 'TMP_REAL=%s\n' "$(cd "$TMPDIR" && pwd -P)"
 printf 'ONBOARDING=%s\n' "${OPENCODE_TEST_ONBOARDING:-}"
 i=0
 for arg in "$@"; do printf 'ARG[%d]=<%s>\n' "$i" "$arg"; i=$((i + 1)); done
@@ -66,6 +67,18 @@ check "XDG_DATA_HOME=$PKG/data" "$OUT" 'symlink resolves package root'
 expect_status 23 env STUB_EXIT=23 "$PKG/run.sh" --desktop
 expect_status 17 env STUB_EXIT=17 "$PKG/run.sh" --cli
 printf '%s\n' '  ok: desktop and CLI exit codes preserved'
+
+if [ "$(uname -s)" = Linux ]; then
+  printf '%s\n' '==> deep Linux paths: short private IPC alias points back to the package'
+  DEEP="$TMP/$(printf '%080d' 0)/portable"
+  mkdir -p "$(dirname "$DEEP")"
+  cp -R "$PKG" "$DEEP"
+  OUT="$("$DEEP/run.sh" --desktop)"
+  check "TMP_REAL=$DEEP/tmp" "$OUT" 'actual temporary files remain inside the portable folder'
+  ALIAS="$(sed -n 's/^TMPDIR=//p' <<< "$OUT")"
+  [ "${#ALIAS}" -lt 60 ] && [ ! -e "$ALIAS" ] && [ ! -L "$ALIAS" ]
+  printf '%s\n' '  ok: short IPC alias cleaned after application exit'
+fi
 
 printf '%s\n' '==> explicit web mode and no silent desktop fallback'
 OUT="$("$PKG/run.sh" --serve --log-level debug)"
