@@ -1,0 +1,149 @@
+name: Portable desktop
+
+on:
+  push:
+    branches: [main, "arena/**"]
+  pull_request:
+  workflow_dispatch:
+
+# Superseded builds are cancelled; publishing/pruning also checks release age and ownership.
+concurrency:
+  group: portable-desktop-${{ github.repository }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci --ignore-scripts --no-fund
+      - run: node --test tests/patch-desktop.test.mjs
+      - run: python scripts/ci-run.py python -m unittest discover -s tests -p "test_*.py"
+      - if: runner.os != 'Windows'
+        run: bash tests/test-launcher.sh
+
+  prepare:
+    needs: test
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Create unpublished staging release (no Actions artifact storage)
+        if: github.event_name != 'pull_request'
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-run.py python scripts/release-portable.py prepare
+
+  desktop:
+    needs: [test, prepare]
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            os: linux
+            arch: x64
+          - runner: windows-latest
+            os: windows
+            arch: x64
+          - runner: macos-latest
+            os: darwin
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci --ignore-scripts --no-fund
+      - name: Build native desktop (no browser fallback)
+        run: python scripts/ci-run.py python packaging/build-portable.py --source github --os ${{ matrix.os }} --arch ${{ matrix.arch }}
+      - name: Extract the actual distributable into a disposable test folder
+        id: package
+        run: |
+          python - <<'PY'
+          import os, pathlib, shutil
+          archives = list(pathlib.Path('dist').glob('opencode-portable-*.tar.gz')) + list(pathlib.Path('dist').glob('opencode-portable-*.zip'))
+          assert len(archives) == 1, archives
+          shutil.unpack_archive(str(archives[0]), 'dist/verify')
+          package = next(pathlib.Path('dist/verify').glob('opencode-portable-*'))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'path={package.as_posix()}\n')
+          PY
+      - if: runner.os == 'Linux'
+        name: CLI, authenticated web API and real Electron/Xvfb smoke-test
+        timeout-minutes: 3
+        run: python scripts/ci-run.py xvfb-run -a python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
+      - if: runner.os != 'Linux'
+        name: CLI, authenticated web API and real Electron smoke-test
+        timeout-minutes: 3
+        run: python scripts/ci-run.py python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
+      - name: Upload verified files to the draft Release and verify GitHub digests
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-run.py python scripts/release-portable.py upload --tag "${{ needs.prepare.outputs.tag }}"
+
+  publish:
+    needs: [prepare, desktop]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Publish complete release, then delete older managed portable releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-run.py python scripts/release-portable.py publish --tag "${{ needs.prepare.outputs.tag }}"
+
+  cleanup:
+    needs: [prepare, desktop, publish]
+    if: ${{ always() && needs.prepare.outputs.tag != '' && needs.publish.result != 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Remove failed draft only; never remove the published working version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/ci-run.py python scripts/release-portable.py abort --tag "${{ needs.prepare.outputs.tag }}"
