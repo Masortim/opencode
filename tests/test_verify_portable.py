@@ -22,7 +22,8 @@ class VerifyPortableTests(unittest.TestCase):
         proof = {"test": "real-cli-live-free-cloud", "passed": True, "live": True,
                  "toolRoundTrip": True, "finalAnswerReturnedProof": True, "noAccountKey": True,
                  "paidFallback": False, "catalogue": {"status": None, "eligible": 0, "error": "network_error"},
-                 "attempts": [], "unrelated": "must not be surfaced"}
+                 "attempts": [{"model": "fixture-free", "status": 400, "synthetic_error": "bad\n" + "x" * 600,
+                               "secret": "must not be surfaced"}], "unrelated": "must not be surfaced"}
         encoded = json.dumps(proof)
         parsed = verify.parse_cloud_report("helper startup line\n" + encoded + "\n")
         self.assertEqual(parsed, proof)
@@ -31,6 +32,9 @@ class VerifyPortableTests(unittest.TestCase):
         self.assertFalse(verify.valid_cloud_report({**proof, "paidFallback": True}))
         details = verify.cloud_failure_details(parsed, 1)
         self.assertEqual(details["catalogue"], {"status": None, "eligible": 0, "error": "network_error"})
+        self.assertEqual(len(details["attempts"][0]["synthetic_error"]), 500)
+        self.assertNotIn("\n", details["attempts"][0]["synthetic_error"])
+        self.assertNotIn("secret", json.dumps(details))
         self.assertNotIn("unrelated", json.dumps(details))
 
     def test_real_desktop_config_probe_authenticates_only_to_loopback_and_checks_virtual_model(self):

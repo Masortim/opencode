@@ -138,11 +138,19 @@ def cloud_failure_details(proof, exit_code):
     proof = proof if isinstance(proof, dict) else {}
     catalogue = proof.get("catalogue") if isinstance(proof.get("catalogue"), dict) else {}
     attempts = proof.get("attempts") if isinstance(proof.get("attempts"), list) else []
+    safe_attempts = []
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            continue
+        item = {key: attempt.get(key) for key in ("model", "status", "error") if key in attempt}
+        error = attempt.get("synthetic_error")
+        if isinstance(error, str):
+            item["synthetic_error"] = re.sub(r"[\x00-\x1f\x7f]", " ", error)[:500]
+        safe_attempts.append(item)
     return {
         "exitCode": exit_code,
         "catalogue": {key: catalogue.get(key) for key in ("status", "eligible", "error") if key in catalogue},
-        "attempts": [{key: attempt.get(key) for key in ("model", "status", "error") if key in attempt}
-                     for attempt in attempts if isinstance(attempt, dict)],
+        "attempts": safe_attempts,
         "toolRoundTrip": proof.get("toolRoundTrip") is True,
         "finalAnswerReturnedProof": proof.get("finalAnswerReturnedProof") is True,
     }
