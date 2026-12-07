@@ -75,22 +75,6 @@ public class Stub {
         for i, value in enumerate(values):
             self.assertIn(f"ARG[{i}]=<{value}>", result.stdout)
 
-    def test_free_supervisor_modes_and_arguments(self):
-        pointer = self.pkg / "free-router.path"
-        pointer.write_text("bin/stub.exe\n", encoding="ascii")
-        try:
-            result = self.run_launcher("--cli", "two words", "", 'embedded"quote')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            for i, value in enumerate([str(self.pkg), "cli", "two words", "", 'embedded"quote']):
-                self.assertIn(f"ARG[{i}]=<{value}>", result.stdout)
-            for flag, mode in (("--free-settings", "settings"), ("--free-status", "status"), ("--free-stop", "stop"), ("--serve", "web")):
-                result = self.run_launcher(flag)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f"ARG[1]=<{mode}>", result.stdout)
-            self.assertEqual(self.run_launcher("--cli", exit_code=19).returncode, 19)
-        finally:
-            pointer.unlink()
-
     def test_real_exit_code_and_explicit_serve(self):
         self.assertEqual(self.run_launcher("--desktop", exit_code=37).returncode, 37)
         result = self.run_launcher("--serve")

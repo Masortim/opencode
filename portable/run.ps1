@@ -17,13 +17,10 @@ try {
             '--cli'     { $Mode = 'cli'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
             '--serve'   { $Mode = 'web'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
             '--desktop' { $Mode = 'desktop'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
-            '--free-settings' { $Mode = 'settings'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
-            '--free-status' { $Mode = 'status'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
-            '--free-stop' { $Mode = 'stop'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
-            '--help-portable' { Write-Output 'Usage: run.bat [--desktop | --cli | --serve | --free-settings | --free-status | --free-stop] [arguments...]'; exit 0 }
+            '--help-portable' { Write-Output 'Usage: run.bat [--desktop | --cli | --serve] [application arguments...]'; exit 0 }
         }
     }
-    if ($Mode -notin @('desktop', 'cli', 'web', 'settings', 'status', 'stop')) { throw 'Invalid portable.kind' }
+    if ($Mode -notin @('desktop', 'cli', 'web')) { throw 'Invalid portable.kind' }
     foreach ($Directory in @('data', 'config', 'cache', 'state', 'desktop', 'session', 'tmp', 'workspace')) {
         [void][IO.Directory]::CreateDirectory((Join-Path $Root $Directory))
     }
@@ -39,7 +36,6 @@ try {
     $env:LOCALAPPDATA = "$Root\config\Local"
     [void][IO.Directory]::CreateDirectory($env:LOCALAPPDATA)
     $env:OPENCODE_DISABLE_AUTOUPDATE = '1'
-    $env:OPENCODE_PORTABLE_TMP = "$Root\tmp"
     Remove-Item Env:OPENCODE_TEST_ONBOARDING, Env:OPENCODE_DESKTOP_USER_DATA -ErrorAction SilentlyContinue
 
     function Read-AppPath([string]$Name) {
@@ -53,10 +49,7 @@ try {
         if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "Executable missing: $Relative" }
         return $Executable
     }
-    $UseRouter = Test-Path -LiteralPath "$Root\free-router.path"
-    if ($Mode -in @('settings', 'status', 'stop')) {
-        if (-not $UseRouter) { throw 'This legacy package has no Auto Free helper; download a current release' }
-    } elseif ($Mode -eq 'desktop') {
+    if ($Mode -eq 'desktop') {
         if (-not (Test-Path -LiteralPath "$Root\desktop.path")) { throw 'No Electron desktop bundled; build --source github or use --serve explicitly.' }
         $Executable = Read-AppPath 'desktop.path'
     } else {
@@ -65,12 +58,8 @@ try {
             $Port = if ($env:OPENCODE_PORT) { $env:OPENCODE_PORT } else { '0' }
             if ($Port -notmatch '^\d{1,5}$' -or [int]$Port -gt 65535) { throw 'OPENCODE_PORT must be 0..65535' }
             Write-Output 'Browser-only mode. Open the printed local URL (username: opencode; password printed by server). Ctrl+C stops it.'
-            if (-not $UseRouter) { $AppArgs = @('serve', '--hostname', '127.0.0.1', '--port', $Port) + $AppArgs }
+            $AppArgs = @('serve', '--hostname', '127.0.0.1', '--port', $Port) + $AppArgs
         }
-    }
-    if ($UseRouter) {
-        $Executable = Read-AppPath 'free-router.path'
-        $AppArgs = @($Root, $Mode) + $AppArgs
     }
     # Windows PowerShell 5's native-call marshaller drops empty arguments and embedded quotes.
     # Use the documented CommandLineToArgvW escaping rules, without cmd.exe or shell evaluation.

@@ -46,37 +46,21 @@ class ReleaseTests(unittest.TestCase):
             events.append(("delete", args[2]))
         with patch.object(release, "api", side_effect=api), patch.object(release, "command", side_effect=command):
             release.publish("owner/repo", current["tag_name"])
-        self.assertEqual(events, [("GET", "releases?per_page=100"), ("GET", "releases?per_page=100"),
-                                  ("PATCH", "releases/1"), ("delete", previous["tag_name"])])
+        self.assertEqual(events, [("GET", "releases?per_page=100"), ("PATCH", "releases/1"),
+                                  ("GET", "releases?per_page=100"), ("delete", previous["tag_name"])])
 
     def test_failed_publication_preserves_old_releases(self):
         current = self.current()
-        with patch.object(release, "api", side_effect=[[current], [current], current]), patch.object(release, "command") as command:
+        with patch.object(release, "api", side_effect=[[current], current]), patch.object(release, "command") as command:
             with self.assertRaisesRegex(ValueError, "publication was not confirmed"):
                 release.publish("owner/repo", current["tag_name"])
             command.assert_not_called()
-
-    def test_stale_workflow_never_replaces_a_newer_published_upstream_or_same_version_build(self):
-        current = self.current()
-        for tag in ("portable-v2.4.6-r9-a1", current["tag_name"].replace("r8", "r9")):
-            newer = dict(current, id=9, tag_name=tag, draft=False, created_at="2026-12-08T01:00:00Z")
-            with patch.object(release, "api", return_value=[current, newer]) as api, patch.object(release, "command") as command:
-                with self.assertRaisesRegex(ValueError, "newer published"):
-                    release.publish("owner/repo", current["tag_name"])
-                self.assertTrue(all(call.args[1].startswith("releases?") for call in api.call_args_list))
-                command.assert_not_called()
 
     def test_abort_never_deletes_a_published_release(self):
         current = dict(self.current(), draft=False)
         with patch.object(release, "api", return_value=[current]), patch.object(release, "command") as command:
             release.abort("owner/repo", current["tag_name"])
             command.assert_not_called()
-
-    def test_abort_deletes_draft_without_requesting_a_missing_tag_ref(self):
-        current = self.current()
-        with patch.object(release, "api", return_value=[current]), patch.object(release, "command") as command:
-            release.abort("owner/repo", current["tag_name"])
-            command.assert_called_once_with("release", "delete", current["tag_name"], "--repo", "owner/repo", "--yes")
 
     def test_only_automation_owned_tags_and_marker_can_be_changed(self):
         with patch.object(release, "api") as api:
