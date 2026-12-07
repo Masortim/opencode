@@ -44,6 +44,11 @@ export function retryUntil(response, text, now) {
     if (until > now) return until
   }
   if (/daily|per.day|quota.*(?:exhaust|exceed)|exhaust.*quota/i.test(text)) return nextDay(now)
+  // OpenCode's public service reports exhausted free access as "Free usage limit reached",
+  // not as a daily quota. Avoid hammering the same exhausted provider on every CLI request.
+  const usageLimit = /usage\s+limit(?:\s+has\s+been)?\s+(?:reached|exhausted|exceeded)/i.test(text) ||
+    /(?:reached|exhausted|exceeded)\s+(?:the\s+)?(?:free\s+)?usage\s+limit/i.test(text)
+  if (response.status === 429 && usageLimit) return now + 24 * 60 * 60 * 1000
   return now + (response.status === 401 || response.status === 403 || response.status === 402 ? 300000 : 60000)
 }
 const validID = (id) => typeof id === "string" && /^[\w./:@+-]{1,220}$/.test(id)
@@ -92,7 +97,11 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
   }
   async function cool(model, response, text = "", reason = "") {
     const shared = [401, 402, 403, 429].includes(response.status)
-    const until = shared ? retryUntil(response, text, now()) : now() + (response.status === 404 ? 3600000 : 30000)
+    // A catalogue can lag a model removal. Keep a model marked "unavailable" out of rotation
+    // much longer than ordinary transient/schema incompatibility failures.
+    const modelUnavailable = response.status === 404 || reason === "model_unavailable"
+    const modelCooldown = modelUnavailable ? 3600000 : 30000
+    const until = shared ? retryUntil(response, text, now()) : now() + modelCooldown
     const target = shared ? state.providers : state.models
     target[shared ? model.provider : `${model.provider}/${model.id}`] = { until, reason: `HTTP ${response.status}${reason ? " " + reason : ""}` }
     await save()

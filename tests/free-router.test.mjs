@@ -85,16 +85,35 @@ test("Retry-After dates and quota resets do not get shortened by the default coo
   const now = Date.UTC(2026, 11, 7, 12)
   assert.equal(retryUntil({ status: 429, headers: new Headers({ "retry-after": "Wed, 09 Dec 2026 00:00:00 GMT" }) }, "", now), Date.UTC(2026, 11, 9))
   assert.equal(retryUntil({ status: 429, headers: new Headers() }, "Daily quota exhausted", now), Date.UTC(2026, 11, 8))
+  assert.equal(retryUntil({ status: 429, headers: new Headers() }, "Free usage limit reached. Free models work in OpenCode.", now), now + 24 * 60 * 60 * 1000)
   assert.equal(retryUntil({ status: 429, headers: new Headers({ "x-ratelimit-reset": String((now + 3600000) / 1000) }) }, "", now), now + 3600000)
 })
 
-test("all quotas exhausted: return a bounded, explanatory error and never a paid fallback", async (t) => {
-  const s = await setup(t, { complete: () => Response.json({ error: { message: "daily quota exhausted" } }, { status: 429 }) })
+test("a stale catalogue entry marked model unavailable is cooled for an hour, not retried each request", async (t) => {
+  const now = Date.now()
+  const s = await setup(t, {
+    clock: () => now,
+    config: config({ providers: { opencode: true, openrouter: false }, preferred: ["opencode/fixture-free"] }),
+    complete: () => Response.json({ error: { message: "Upstream request failed: Model is unavailable." } }, { status: 400 }),
+  })
+  assert.equal((await s.ask()).status, 503)
+  assert.match(s.router.state.models["opencode/fixture-free"].reason, /model_unavailable/)
+  assert.ok(s.router.state.models["opencode/fixture-free"].until >= now + 3600000)
+  assert.equal((await s.ask()).status, 503)
+  assert.equal(s.calls.length, 1)
+})
+
+test("all free usage quotas exhausted: return a bounded error, persist cooldowns, never use a paid fallback", async (t) => {
+  const s = await setup(t, { complete: () => Response.json({ error: { message: "Free usage limit reached. Free models work in OpenCode." } }, { status: 429 }) })
   const response = await s.ask()
   assert.equal(response.status, 503)
   const value = await response.json()
   assert.match(value.error.message, /no paid fallback/i)
   assert.equal(value.error.attempted.length, 2)
+  for (const provider of ["openrouter", "opencode"]) {
+    assert.match(s.router.state.providers[provider].reason, /provider_rate_limit/)
+    assert.ok(s.router.state.providers[provider].until > Date.now() + 23 * 60 * 60 * 1000)
+  }
   assert.equal((await s.ask()).status, 503)
   assert.equal(s.calls.length, 2)
 })

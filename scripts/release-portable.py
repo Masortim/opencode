@@ -89,7 +89,8 @@ Reopen settings with
 Providers: OpenCode public free models (no paid Zen key is sent), and OpenRouter zero-priced `:free` variants
 (optional key entered **locally**, never in a GitHub issue/chat). No keys are included in the download.
 Catalogues refresh every five minutes. Ranking is a configurable coding/reasoning/context/recency heuristic, not a benchmark.
-429 cooldowns apply to the whole provider, survive restarts and honor Retry-After. No key/account rotation, no paid fallback.
+429 cooldowns apply to the whole provider, survive restarts and honor Retry-After. Explicit free usage-limit responses pause
+that provider for 24 hours; unavailable catalogue models cool for one hour. No key/account rotation, no paid fallback.
 **This is not unlimited API access:** if all eligible providers are unavailable, the request stops with an explanation.
 No automatic replay after content/tool-call output has started. Text + JSON function tools only in this release.
 
