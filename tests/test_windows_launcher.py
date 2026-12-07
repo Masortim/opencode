@@ -14,7 +14,7 @@ class WindowsLauncherTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="OpenCode portable ! ")
-        cls.root = Path(cls.temp.name)
+        cls.root = Path(cls.temp.name).resolve()  # Windows expands RUNNER~1 in PowerShell's PSScriptRoot.
         cls.pkg = cls.root / "Портативный OpenCode !"
         (cls.pkg / "bin").mkdir(parents=True)
         for name in ("run.bat", "run.ps1", "portable.ini"):

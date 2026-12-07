@@ -148,7 +148,7 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(integrity["hash"], hashlib.sha256(new).hexdigest())
         self.assertEqual(integrity["blocks"], [hashlib.sha256(new).hexdigest()])
         # Validate our rewritten format with the official Electron ASAR implementation.
-        script = 'import {extractFile} from "@electron/asar";process.stdout.write(extractFile(process.argv[1],"out/main/index.js"))'
+        script = 'import {extractFile} from "@electron/asar";import path from "node:path";process.stdout.write(extractFile(process.argv[1],path.join("out","main","index.js")))'
         output = subprocess.check_output(["node", "--input-type=module", "-e", script, str(file)], cwd=ROOT)
         self.assertEqual(output, new)
 
@@ -226,6 +226,17 @@ class BuilderTests(unittest.TestCase):
         with zipfile.ZipFile(archive) as stream:
             self.assertIn("pkg/data/", stream.namelist())
             self.assertEqual(stream.read("pkg/file"), b"content")
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink alias for the macOS /var regression")
+    def test_patcher_cli_runs_through_symlinked_parent_directory(self):
+        alias = self.root / "aliased-packaging"
+        alias.symlink_to(ROOT / "packaging", target_is_directory=True)
+        main = self.root / "out/main"
+        main.mkdir(parents=True)
+        (main / "index.js").write_bytes(JS)
+        result = subprocess.check_output(["node", str(alias / "patch-desktop.mjs"), str(main)], text=True)
+        self.assertEqual(json.loads(result)["environment"], 1)
+        self.assertIn("__ocPortableRoot", (main / "index.js").read_text())
 
     def test_windows_asar_integrity_fuse_is_checked_not_disabled(self):
         executable = self.root / "OpenCode.exe"

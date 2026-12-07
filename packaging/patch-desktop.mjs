@@ -3,6 +3,7 @@
 import { parse } from "acorn"
 import { simple } from "acorn-walk"
 import { readdir, readFile, writeFile } from "node:fs/promises"
+import { realpathSync } from "node:fs"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -82,7 +83,8 @@ export async function patchDirectory(root) {
   return report
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves the entry module's real path; argv may still contain macOS /var -> /private/var.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     if (!process.argv[2]) throw new Error("Usage: node packaging/patch-desktop.mjs <extracted-out/main>")
     console.log(JSON.stringify(await patchDirectory(process.argv[2])))
