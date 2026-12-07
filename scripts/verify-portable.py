@@ -11,13 +11,11 @@ import base64
 import json
 import os
 from pathlib import Path
-import queue
 import re
 import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -54,36 +52,38 @@ def stop(process):
         process.wait(timeout=5)
 
 
-def spawn(command, env, cwd):
-    return subprocess.Popen(command, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
-                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+def spawn(command, env, cwd, name):
+    # Electron/CLI may detach a service that inherits stdout. A PIPE + reader thread
+    # would hang forever on close even after the launcher exits. Use a bounded log.
+    log = cwd / f"{name}-smoke.log"
+    with log.open("wb") as output:
+        process = subprocess.Popen(command, env=env, cwd=cwd, stdout=output, stderr=subprocess.STDOUT,
+                                   start_new_session=os.name != "nt",
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+    return process, log
+
+
+def output_of(log):
+    return log.read_text(encoding="utf-8", errors="replace")[-20000:]
 
 
 def smoke_web(pkg, env, cwd):
-    process = spawn(launcher(pkg) + ["--serve"], env, cwd)
-    lines = queue.Queue()
-    def read_lines():
-        for line in process.stdout:
-            lines.put(line)
-    reader = threading.Thread(target=read_lines, daemon=True)
-    reader.start()
+    process, log = spawn(launcher(pkg) + ["--serve"], env, cwd, "web")
     url = password = None
     try:
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline and not (url and password):
-            if process.poll() is not None and lines.empty():
-                raise ValueError(f"Web server exited before readiness (code {process.returncode})")
-            try:
-                line = lines.get(timeout=0.25)
-            except queue.Empty:
-                continue
-            match = re.search(r"server listening on (http://127\.0\.0\.1:\d+)", line)
+            output = output_of(log)
+            if process.poll() is not None:
+                raise ValueError(f"Web server exited before readiness (code {process.returncode}): {output}")
+            match = re.search(r"server listening on (http://127\.0\.0\.1:\d+)", output)
             if match:
                 url = match.group(1)
-            match = re.search(r"server password (\S+)", line)
+            match = re.search(r"server password (\S+)", output)
             if match:
                 password = match.group(1)
+            if not (url and password):
+                time.sleep(0.25)
         if not url or not password:
             raise ValueError("Timed out waiting for loopback server URL/password")
         with urlopen(url + "/", timeout=10) as response:
@@ -111,28 +111,18 @@ def smoke_web(pkg, env, cwd):
         print("  ok: real web UI + JS bundle, unauthorized API rejected, authenticated API responds")
     finally:
         stop(process)
-        reader.join(timeout=3)
-        process.stdout.close()
 
 
 def smoke_desktop(pkg, env, cwd):
     if sys.platform.startswith("linux") and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
         raise ValueError("GUI smoke-test needs a display, e.g. xvfb-run -a python3 scripts/verify-portable.py ... --desktop")
-    process = spawn(launcher(pkg) + ["--desktop", "--disable-gpu"], env, cwd)
-    output = []
-    def drain():
-        for line in process.stdout:
-            output.append(line)
-            if len(output) > 200:
-                del output[:100]
-    reader = threading.Thread(target=drain, daemon=True)
-    reader.start()
+    process, log = spawn(launcher(pkg) + ["--desktop", "--disable-gpu"], env, cwd, "desktop")
     try:
         deadline = time.monotonic() + 45
         ready_since = None
         while time.monotonic() < deadline:
             if process.poll() is not None:
-                raise ValueError(f"Desktop exited with code {process.returncode}: {''.join(output)[-3000:]}")
+                raise ValueError(f"Desktop exited with code {process.returncode}: {output_of(log)[-3000:]}")
             # compile-cache is created by the main process, not by the wrapper's mkdir.
             if (pkg / "desktop/compile-cache").is_dir():
                 ready_since = ready_since or time.monotonic()
@@ -140,11 +130,9 @@ def smoke_desktop(pkg, env, cwd):
                     print("  ok: Electron main process stayed alive and created the local desktop profile")
                     return
             time.sleep(0.5)
-        raise ValueError(f"Desktop did not create its portable profile: {''.join(output)[-3000:]}")
+        raise ValueError(f"Desktop did not create its portable profile: {output_of(log)[-3000:]}")
     finally:
         stop(process)
-        reader.join(timeout=3)
-        process.stdout.close()
 
 
 def verify(pkg, web=False, desktop=False):
@@ -177,7 +165,7 @@ def verify(pkg, web=False, desktop=False):
         if desktop:
             raise ValueError("This is a browser-only package; cannot pass a desktop smoke-test")
         print("  note: browser-only package; this does NOT verify Electron desktop")
-    with tempfile.TemporaryDirectory(prefix="opencode-verify-") as temp:
+    with tempfile.TemporaryDirectory(prefix="opencode-verify-", ignore_cleanup_errors=True) as temp:
         home = Path(temp)
         env = os.environ.copy()
         env.update(HOME=str(home), USERPROFILE=str(home), OPENCODE_PORT="0")

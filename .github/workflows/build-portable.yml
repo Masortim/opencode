@@ -6,10 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Serialize publications so an older build cannot replace/delete a newer release.
+# Superseded builds are cancelled; publishing/pruning also checks release age and ownership.
 concurrency:
   group: portable-desktop-${{ github.repository }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -104,9 +104,11 @@ jobs:
           PY
       - if: runner.os == 'Linux'
         name: CLI, authenticated web API and real Electron/Xvfb smoke-test
+        timeout-minutes: 3
         run: python scripts/ci-run.py xvfb-run -a python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
       - if: runner.os != 'Linux'
         name: CLI, authenticated web API and real Electron smoke-test
+        timeout-minutes: 3
         run: python scripts/ci-run.py python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
       - name: Upload verified files to the draft Release and verify GitHub digests
         if: github.event_name != 'pull_request'
