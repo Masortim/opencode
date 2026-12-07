@@ -1,0 +1,93 @@
+// Build-time, fail-closed patch for anomalyco/opencode v2.4.5 main-process bundles.
+// Match semantic AST nodes rather than minified variable names. No renderer changes.
+import { parse } from "acorn"
+import { simple } from "acorn-walk"
+import { readdir, readFile, writeFile } from "node:fs/promises"
+import path from "node:path"
+import { pathToFileURL } from "node:url"
+
+const property = (node, name) => node?.type === "MemberExpression" &&
+  (node.computed ? node.property.type === "Literal" && node.property.value === name : node.property.name === name)
+const processEnv = (node) => property(node, "env") && node.object.type === "Identifier" && node.object.name === "process"
+
+export function patchBundle(code) {
+  const ast = parse(code, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true })
+  const edits = []
+  let environment = 0
+  let protocol = 0
+  simple(ast, {
+    CallExpression(node) {
+      if (property(node.callee, "assign") && node.callee.object.name === "Object" && processEnv(node.arguments[0])) {
+        const settings = node.arguments.find((arg) => arg.type === "ObjectExpression" && arg.properties.some((p) =>
+          p.type === "Property" && (p.key.name ?? p.key.value) === "OPENCODE_CLIENT" && p.value.value === "desktop"))
+        if (settings) {
+          environment++
+          // Capture the root BEFORE login-shell environment is merged. Upstream deletes XDG_STATE_HOME on Windows
+          // and shell startup files may override every XDG variable. Restore all portable roots afterwards.
+          const roots = Object.entries({ XDG_DATA_HOME: "data", XDG_CONFIG_HOME: "config", XDG_CACHE_HOME: "cache",
+            XDG_STATE_HOME: "state", TMPDIR: "tmp", TMP: "tmp", TEMP: "tmp" })
+            .map(([key, value]) => `${key}:__ocPortableRoot+${JSON.stringify("/" + value)}`).join(",")
+          const overrides = `{${roots},OPENCODE_DESKTOP_TEST_ROOT:__ocPortableRoot,OPENCODE_DISABLE_AUTOUPDATE:"1"}`
+          const original = code.slice(node.start, node.end - 1)
+          edits.push({ start: node.start, end: node.end,
+            text: `((__ocPortableRoot)=>${original},__ocPortableRoot?${overrides}:{ }))(process.env.OPENCODE_DESKTOP_TEST_ROOT)` })
+        }
+      }
+      // Packaged upstream always registers the opencode: protocol, even when its disable env flag is set.
+      // A portable copy must not overwrite the installed copy's OS association on every start.
+      if (property(node.callee, "setAsDefaultProtocolClient") && node.arguments[0]?.value === "opencode") {
+        protocol++
+        edits.push({ start: node.start, end: node.end, text: "false/* portable: no OS protocol registration */" })
+      }
+    },
+  })
+  let output = code
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    output = output.slice(0, edit.start) + edit.text + output.slice(edit.end)
+  }
+  // Do not ship syntactically invalid JavaScript even if the upstream bundler changes.
+  if (edits.length) parse(output, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true })
+  return { code: output, environment, protocol }
+}
+
+async function filesIn(root) {
+  const files = []
+  for (const item of await readdir(root, { withFileTypes: true })) {
+    const file = path.join(root, item.name)
+    if (item.isDirectory()) files.push(...await filesIn(file))
+    else if (item.name.endsWith(".js") || item.name.endsWith(".mjs") || item.name.endsWith(".cjs")) files.push(file)
+  }
+  return files
+}
+
+export async function patchDirectory(root) {
+  const report = { environment: 0, protocol: 0, files: [] }
+  const changes = []
+  for (const file of await filesIn(root)) {
+    const input = await readFile(file, "utf8")
+    // Avoid parsing large unrelated bundles (the Effect runtime, etc.).
+    if (!input.includes("OPENCODE_CLIENT") && !input.includes("setAsDefaultProtocolClient")) continue
+    const result = patchBundle(input)
+    report.environment += result.environment
+    report.protocol += result.protocol
+    if (result.code !== input) {
+      report.files.push(path.relative(root, file).split(path.sep).join("/"))
+      changes.push([file, result.code])
+    }
+  }
+  if (report.environment !== 1 || report.protocol !== 1) {
+    throw new Error(`Unsupported upstream bundle: expected exactly one environment merge and one protocol registration, got ${JSON.stringify(report)}`)
+  }
+  for (const [file, code] of changes) await writeFile(file, code)
+  return report
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    if (!process.argv[2]) throw new Error("Usage: node packaging/patch-desktop.mjs <extracted-out/main>")
+    console.log(JSON.stringify(await patchDirectory(process.argv[2])))
+  } catch (error) {
+    console.error(error.message)
+    process.exitCode = 1
+  }
+}
