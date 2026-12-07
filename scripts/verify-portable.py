@@ -117,6 +117,37 @@ def smoke_web(pkg, env, cwd):
         stop(process)
 
 
+def parse_cloud_report(output):
+    for line in reversed(output.splitlines()):
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and value.get("test") == "real-cli-live-free-cloud":
+            return value
+    return None
+
+
+def valid_cloud_report(proof):
+    return (isinstance(proof, dict) and proof.get("passed") is True and proof.get("live") is True
+            and proof.get("toolRoundTrip") is True and proof.get("finalAnswerReturnedProof") is True
+            and proof.get("noAccountKey") is True and proof.get("paidFallback") is False)
+
+
+def cloud_failure_details(proof, exit_code):
+    proof = proof if isinstance(proof, dict) else {}
+    catalogue = proof.get("catalogue") if isinstance(proof.get("catalogue"), dict) else {}
+    attempts = proof.get("attempts") if isinstance(proof.get("attempts"), list) else []
+    return {
+        "exitCode": exit_code,
+        "catalogue": {key: catalogue.get(key) for key in ("status", "eligible", "error") if key in catalogue},
+        "attempts": [{key: attempt.get(key) for key in ("model", "status", "error") if key in attempt}
+                     for attempt in attempts if isinstance(attempt, dict)],
+        "toolRoundTrip": proof.get("toolRoundTrip") is True,
+        "finalAnswerReturnedProof": proof.get("finalAnswerReturnedProof") is True,
+    }
+
+
 def desktop_service_has_free_model(pkg, cwd):
     registration = pkg / "state/opencode/service.json"
     try:
@@ -234,12 +265,13 @@ def verify(pkg, web=False, desktop=False, cloud=False):
                 raise ValueError("Native free router diagnostic failed")
         print("  ok: shipped helper + real OpenCode CLI -> mocked provider quota 429 -> free-provider SSE response")
         if cloud:
-            tested = subprocess.check_output([str(helper), "--cloud-test", str(pkg / manifest["cli"])], env=env, cwd=home, text=True, timeout=210)
-            proof = json.loads(tested)
-            if not (proof.get("passed") is True and proof.get("live") is True and proof.get("toolRoundTrip") is True
-                    and proof.get("finalAnswerReturnedProof") is True and proof.get("noAccountKey") is True
-                    and proof.get("paidFallback") is False):
-                raise ValueError("Actual public free-cloud/tool/answer generation was not verified; keep the previous release")
+            result = subprocess.run([str(helper), "--cloud-test", str(pkg / manifest["cli"])], env=env, cwd=home,
+                                    text=True, capture_output=True, timeout=210)
+            proof = parse_cloud_report(result.stdout)
+            if result.returncode != 0 or not valid_cloud_report(proof):
+                details = cloud_failure_details(proof, result.returncode)
+                raise ValueError("Actual public free-cloud/tool/answer generation was not verified; keep the previous release; diagnostic="
+                                 + json.dumps(details, sort_keys=True))
             print("  ok: REAL public free cloud + actual CLI read-tool-and-answer round trip: " + json.dumps(proof))
         # Enable the default overlay for the ordinary launcher/web/desktop smokes too.
         (pkg / "config/portable-free.json").write_text(json.dumps({"version": 1, "enabled": True,

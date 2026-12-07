@@ -18,6 +18,21 @@ spec.loader.exec_module(verify)
 
 
 class VerifyPortableTests(unittest.TestCase):
+    def test_cloud_report_requires_live_real_cli_tool_answer_and_safe_diagnostics(self):
+        proof = {"test": "real-cli-live-free-cloud", "passed": True, "live": True,
+                 "toolRoundTrip": True, "finalAnswerReturnedProof": True, "noAccountKey": True,
+                 "paidFallback": False, "catalogue": {"status": None, "eligible": 0, "error": "network_error"},
+                 "attempts": [], "unrelated": "must not be surfaced"}
+        encoded = json.dumps(proof)
+        parsed = verify.parse_cloud_report("helper startup line\n" + encoded + "\n")
+        self.assertEqual(parsed, proof)
+        self.assertTrue(verify.valid_cloud_report(parsed))
+        self.assertFalse(verify.valid_cloud_report({**proof, "live": False}))
+        self.assertFalse(verify.valid_cloud_report({**proof, "paidFallback": True}))
+        details = verify.cloud_failure_details(parsed, 1)
+        self.assertEqual(details["catalogue"], {"status": None, "eligible": 0, "error": "network_error"})
+        self.assertNotIn("unrelated", json.dumps(details))
+
     def test_real_desktop_config_probe_authenticates_only_to_loopback_and_checks_virtual_model(self):
         with tempfile.TemporaryDirectory() as temp:
             pkg = pathlib.Path(temp)
