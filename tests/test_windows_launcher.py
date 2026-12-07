@@ -19,7 +19,6 @@ class WindowsLauncherTests(unittest.TestCase):
         (cls.pkg / "bin").mkdir(parents=True)
         for name in ("run.bat", "run.ps1", "portable.ini"):
             shutil.copy2(ROOT / "portable" / name, cls.pkg / name)
-        (cls.pkg / "portable.kind").write_text("desktop\n", encoding="ascii")
         (cls.pkg / "cli.path").write_text("bin/stub.exe\n", encoding="ascii")
         (cls.pkg / "desktop.path").write_text("bin/stub.exe\n", encoding="ascii")
         source = cls.root / "stub.cs"

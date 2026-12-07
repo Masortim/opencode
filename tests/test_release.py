@@ -18,7 +18,7 @@ class ReleaseTests(unittest.TestCase):
         return {"id": 1, "tag_name": "portable-v2.4.5-r8-a1", "draft": True, "created_at": "2026-12-07T01:00:00Z",
                 "html_url": "https://github.com/owner/repo/releases/tag/portable-v2.4.5-r8-a1", "body": release.MARKER,
                 "assets": [{"name": name, "size": 100, "digest": "sha256:" + "a" * 64} for name in
-                           (*release.ARCHIVES, *(name + ".sha256" for name in release.ARCHIVES))]}
+                           (release.ARCHIVE, release.ARCHIVE + ".sha256")]}
 
     def test_incomplete_draft_never_publishes_or_deletes_old_release(self):
         current = self.current()
@@ -74,7 +74,7 @@ class ReleaseTests(unittest.TestCase):
     def test_upload_verifies_local_checksum_and_github_digest(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
-            file = output / release.ARCHIVES[0]
+            file = output / release.ARCHIVE
             file.write_bytes(b"native archive fixture")
             checksum = Path(str(file) + ".sha256")
             checksum.write_text(f"{release.file_hash(file)}  {file.name}\n")

@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $AppArgs = @($args)
 try {
     $Root = $PSScriptRoot
-    $Mode = if (Test-Path -LiteralPath "$Root\portable.kind") { (Get-Content -LiteralPath "$Root\portable.kind" -Raw).Trim() } else { 'desktop' }
+    $Mode = 'desktop'
     $CliOnly = '0'
     if (Test-Path -LiteralPath "$Root\portable.ini") {
         foreach ($Line in Get-Content -LiteralPath "$Root\portable.ini") {
@@ -20,7 +20,7 @@ try {
             '--help-portable' { Write-Output 'Usage: run.bat [--desktop | --cli | --serve] [application arguments...]'; exit 0 }
         }
     }
-    if ($Mode -notin @('desktop', 'cli', 'web')) { throw 'Invalid portable.kind' }
+    if ($Mode -notin @('desktop', 'cli', 'web')) { throw 'Invalid portable mode' }
     foreach ($Directory in @('data', 'config', 'cache', 'state', 'desktop', 'session', 'tmp', 'workspace')) {
         [void][IO.Directory]::CreateDirectory((Join-Path $Root $Directory))
     }
@@ -50,14 +50,14 @@ try {
         return $Executable
     }
     if ($Mode -eq 'desktop') {
-        if (-not (Test-Path -LiteralPath "$Root\desktop.path")) { throw 'No Electron desktop bundled; build --source github or use --serve explicitly.' }
+        if (-not (Test-Path -LiteralPath "$Root\desktop.path")) { throw 'No Electron desktop bundled; rebuild this Windows package.' }
         $Executable = Read-AppPath 'desktop.path'
     } else {
         $Executable = Read-AppPath 'cli.path'
         if ($Mode -eq 'web') {
             $Port = if ($env:OPENCODE_PORT) { $env:OPENCODE_PORT } else { '0' }
             if ($Port -notmatch '^\d{1,5}$' -or [int]$Port -gt 65535) { throw 'OPENCODE_PORT must be 0..65535' }
-            Write-Output 'Browser-only mode. Open the printed local URL (username: opencode; password printed by server). Ctrl+C stops it.'
+            Write-Output 'Local server mode. Open the printed URL (username: opencode; password printed by server). Ctrl+C stops it.'
             $AppArgs = @('serve', '--hostname', '127.0.0.1', '--port', $Port) + $AppArgs
         }
     }

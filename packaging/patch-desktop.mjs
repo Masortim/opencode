@@ -25,15 +25,14 @@ export function patchBundle(code) {
           p.type === "Property" && (p.key.name ?? staticString(p.key)) === "OPENCODE_CLIENT" && staticString(p.value) === "desktop"))
         if (settings) {
           environment++
-          // Capture the root BEFORE login-shell environment is merged. Upstream deletes XDG_STATE_HOME on Windows
-          // and shell startup files may override every XDG variable. Restore all portable roots afterwards.
+          // Capture the root BEFORE upstream environment merging; restore all portable roots afterwards.
           const roots = Object.entries({ XDG_DATA_HOME: "data", XDG_CONFIG_HOME: "config", XDG_CACHE_HOME: "cache", XDG_STATE_HOME: "state" })
             .map(([key, value]) => `${key}:__ocPortableRoot+${JSON.stringify("/" + value)}`).join(",")
-          const temporary = '__ocPortableTmp||__ocPortableRoot+"/tmp"'
-          const overrides = `{${roots},TMPDIR:${temporary},TMP:${temporary},TEMP:${temporary},OPENCODE_PORTABLE_TMP:${temporary},OPENCODE_DESKTOP_TEST_ROOT:__ocPortableRoot,OPENCODE_DISABLE_AUTOUPDATE:"1"}`
+          const temporary = '__ocPortableRoot+"/tmp"'
+          const overrides = `{${roots},TMPDIR:${temporary},TMP:${temporary},TEMP:${temporary},OPENCODE_DESKTOP_TEST_ROOT:__ocPortableRoot,OPENCODE_DISABLE_AUTOUPDATE:"1"}`
           const original = code.slice(node.start, node.end - 1)
           edits.push({ start: node.start, end: node.end,
-            text: `((__ocPortableRoot,__ocPortableTmp)=>${original},__ocPortableRoot?${overrides}:{ }))(process.env.OPENCODE_DESKTOP_TEST_ROOT,process.env.OPENCODE_PORTABLE_TMP)` })
+            text: `((__ocPortableRoot)=>${original},__ocPortableRoot?${overrides}:{ }))(process.env.OPENCODE_DESKTOP_TEST_ROOT)` })
         }
       }
       // Packaged upstream always registers the opencode: protocol, even when its disable env flag is set.
@@ -90,7 +89,7 @@ export async function patchDirectory(root) {
   return report
 }
 
-// Node resolves the entry module's real path; argv may still contain macOS /var -> /private/var.
+// Resolve the entry module's real path so invocation through a symlink stays reliable.
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     if (!process.argv[2]) throw new Error("Usage: node packaging/patch-desktop.mjs <extracted-out/main>")

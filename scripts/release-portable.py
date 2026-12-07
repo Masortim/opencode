@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage verified desktop archives in a draft Release, publish atomically, prune old managed releases.
+"""Stage the verified Windows ZIP in a draft Release, publish it, and prune old managed releases.
 
 Release assets, not Actions artifacts: no Actions artifact-storage allocation.
 Every remote operation goes through gh with the job-scoped GITHUB_TOKEN.
@@ -18,11 +18,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 MARKER = "<!-- opencode-portable-managed-release -->"
 TAG_RE = re.compile(r"portable-v\d+\.\d+\.\d+-r\d+-a\d+")
-ARCHIVES = (
-    "opencode-portable-linux-x64.tar.gz",
-    "opencode-portable-windows-x64.zip",
-    "opencode-portable-darwin-arm64.tar.gz",
-)
+ARCHIVE = "opencode-portable-windows-x64.zip"
 
 
 def command(*args, capture=False):
@@ -68,24 +64,21 @@ Source commit: `{commit}`. Main branch is not modified by publishing this releas
 | Platform | Archive | Start after extracting the whole archive |
 | --- | --- | --- |
 | Windows x64 | `opencode-portable-windows-x64.zip` | `run.bat` |
-| Linux x64 | `opencode-portable-linux-x64.tar.gz` | `./run.sh` |
-| macOS Apple Silicon | `opencode-portable-darwin-arm64.tar.gz` | `./run.command` |
 
-Each archive has a matching `.sha256` file. Node, Python and 7-Zip are **not** required to run.
+The ZIP has a matching `.sha256` file. Node, Python and 7-Zip are **not** required to run.
 Use a writable folder; do not start the internal executable directly. Provider login/network and host project tools may be required.
 
-Checks before publication: unit/integration tests on all three OSes; extract the actual archive;
-real CLI version and data paths; bundled web UI/JS and authenticated API; Electron process/profile smoke-test (Xvfb on Linux).
+Checks before publication: Windows unit/integration tests; extract the actual ZIP;
+real CLI version and data paths; Electron process/profile smoke-test.
 No paid provider/model call was made as part of verification.
 
 Configuration, sessions, databases, cache and Electron profile stay next to the application.
 This is not an OS sandbox: Git/SSH, plugins, projects and OS keychains are not virtualized.
 Credentials/cookies may require signing in again after moving to another account/computer.
-Linux may create a temporary private IPC symlink in the OS runtime directory for long paths;
-the socket/files are still stored in the portable folder. macOS is ad-hoc re-signed after the portable patches, not upstream-notarized.
+Windows paths and credentials follow the current Windows account and machine.
 
 Automatic executable updates and `opencode:` system protocol registration are disabled.
-See `BUILD.json` inside each archive for hashes, provenance and patch details; see the repository README for build/update instructions.
+See `BUILD.json` inside the ZIP for hashes, provenance and patch details; see the repository README for build/update instructions.
 Previous **automation-managed portable releases** are removed only after this release is complete and published.
 """
 
@@ -120,10 +113,9 @@ def upload(repo, tag, output):
     current = release(repo, tag)
     if not current["draft"]:
         raise ValueError("Never replace assets in an already published release")
-    archives = [output / name for name in ARCHIVES if (output / name).is_file()]
-    if len(archives) != 1:
-        raise ValueError("Each build job must upload exactly its own native archive")
-    archive = archives[0]
+    archive = output / ARCHIVE
+    if not archive.is_file():
+        raise ValueError(f"Windows build archive is missing: {archive.name}")
     checksum = Path(str(archive) + ".sha256")
     expected = f"{file_hash(archive)}  {archive.name}"
     if checksum.read_text(encoding="ascii").strip() != expected:
@@ -139,10 +131,10 @@ def upload(repo, tag, output):
 
 def publish(repo, tag):
     current = release(repo, tag)
-    expected = set(ARCHIVES) | {name + ".sha256" for name in ARCHIVES}
+    expected = {ARCHIVE, ARCHIVE + ".sha256"}
     assets = {item["name"]: item for item in current["assets"]}
     if set(assets) != expected or any(item.get("size", 0) <= 0 or not re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or "") for item in assets.values()):
-        raise ValueError("Incomplete release: all three native archives and verified checksums are required")
+        raise ValueError("Incomplete release: the Windows ZIP and its verified checksum are required")
     if not current["draft"]:
         raise ValueError("Release is already published; refusing an unexpected re-publication")
     published = api(repo, f"releases/{current['id']}", "PATCH", {"draft": False, "prerelease": False, "make_latest": "true"})
