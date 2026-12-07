@@ -115,6 +115,24 @@ export async function runChild(executable, args, env = process.env) {
   } finally { for (const [signal, handler] of Object.entries(handlers)) process.off(signal, handler) }
 }
 
+// The desktop's CLI service is kept in this package's XDG state tree and can outlive Electron.
+// Stop it with the official CLI command; never kill a PID discovered outside this portable root.
+export async function stopManagedService(root, run = runChild) {
+  const registration = path.join(root, "state", "opencode", "service.json")
+  if (!await exists(registration)) return false
+  const executable = await appPath(root, "cli.path")
+  const env = { ...process.env, HOME: root, USERPROFILE: root,
+    XDG_DATA_HOME: path.join(root, "data"), XDG_CONFIG_HOME: path.join(root, "config"),
+    XDG_CACHE_HOME: path.join(root, "cache"), XDG_STATE_HOME: path.join(root, "state"),
+    TMPDIR: path.join(root, "tmp"), TMP: path.join(root, "tmp"), TEMP: path.join(root, "tmp"),
+    OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_CONFIG_PROJECT_DISABLE: "1" }
+  for (const key of ["OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_API_KEY", "OPENROUTER_API_KEY",
+    "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]) delete env[key]
+  const code = await run(executable, ["service", "stop"], env)
+  if (code !== 0 || await exists(registration)) throw new Error("Could not confirm the portable OpenCode background service stopped; do not move the folder yet")
+  return true
+}
+
 // In v2 --standalone is not actually global: purely local utility subcommands reject it.
 export function cliArguments(args) {
   if (args.includes("--standalone") || args.some((arg) => ["--help", "-h", "--version", "-v"].includes(arg))) return args
@@ -130,6 +148,11 @@ export function cliArguments(args) {
 }
 
 export async function main(args = process.argv.slice(2)) {
+  if (args[0] === "--cloud-test") {
+    const { cloudTest } = await import("./cloud-test.mjs")
+    await cloudTest(args[1])
+    return 0
+  }
   if (args[0] === "--self-test" || args[0] === "--integration-test") {
     const { selfTest } = await import("./selftest.mjs")
     await selfTest(args[0] === "--integration-test" ? args[1] : undefined)
@@ -142,13 +165,15 @@ export async function main(args = process.argv.slice(2)) {
   if (mode === "web" && (!/^\d{1,5}$/.test(process.env.OPENCODE_PORT || "0") || Number(process.env.OPENCODE_PORT || "0") > 65535)) throw new Error("OPENCODE_PORT must be 0..65535")
   for (const dir of ["config", "state", "tmp"]) await mkdir(path.join(root, dir), { recursive: true, mode: 0o700 })
   if (mode === "stop") {
+    const stoppedService = await stopManagedService(root)
     const session = await healthy(root)
     if (session) {
       await control(session, "/shutdown", {})
       const deadline = Date.now() + 4000
       while (await exists(lockFile(root)) && Date.now() < deadline) await delay(50)
     }
-    console.log(session ? "Portable free router stopped. Close OpenCode before moving the folder." : "No portable free router is running.")
+    const stopped = [stoppedService && "portable OpenCode background service", session && "Auto Free router"].filter(Boolean)
+    console.log(stopped.length ? `Stopped ${stopped.join(" and ")}.` : "No portable OpenCode service or Auto Free router is running.")
     return 0
   }
   const firstDesktop = mode === "desktop" && !await exists(path.join(root, "config/portable-free.json")) && process.env.OPENCODE_PORTABLE_NONINTERACTIVE !== "1"

@@ -28,7 +28,7 @@ Modes (run.bat / run.command accept the same switches):
   ./run.sh --serve          Explicit local web-server mode
   ./run.sh --free-settings  Local consent/settings page (save to finish)
   ./run.sh --free-status    Pool, last selection/error, cooldowns; no generation
-  ./run.sh --free-stop      Stop router before moving the folder; close apps first
+  ./run.sh --free-stop      Stop the portable CLI service + Auto Free router before moving; close apps first
 portable.ini: CLI_ONLY=1 changes the default to CLI; explicit switches win.
 
 AUTO FREE RULES AND PRIVACY
@@ -82,9 +82,11 @@ selected manually. Cloud availability and genuinely unlimited usage are NOT prom
 
 One authenticated loopback helper is shared by launchers, with a stable identity
 in state/. It exits after about 20 idle seconds without launchers/requests.
-Background generation needs an open portable launcher. Close apps/background
-services and use --free-stop before moving/ejecting the folder. Do not reset
-identity/cooldown files while OpenCode is running.
+The desktop refreshes its managed CLI service with the current portable config on
+launch (preserving PTY handoff); background generation needs an open portable
+launcher. Close apps, then use --free-stop before moving/ejecting the folder; it
+stops the service registered in this package's state tree and the router. Do not
+reset identity/cooldown files while OpenCode is running.
 
 LOCAL DATA AND PORTABILITY LIMITS
 ---------------------------------
@@ -122,9 +124,12 @@ Close the app, back up data, extract a NEW folder, then copy only
  data/config/cache/state/desktop/session into it; never copy an old bin/ over it.
 
 BUILD.json records upstream version/hash, lock hash, helper runtime/hash and patches.
-Native CI checks real CLI/web/auth/Electron and the actual helper's failover with
-MOCKED provider quota/errors/responses. These are not authenticated cloud quota
-or quality tests; no paid generation or user provider key is required in CI.
+Native CI checks the real CLI/web/auth/Electron, helper failover with MOCKED quota,
+errors and responses on all OSes, and one keyless live OpenCode free-cloud/tool/answer
+round trip on Linux using only a random synthetic file. OpenRouter authentication,
+quota exhaustion and model quality remain untested; no paid generation or user key is
+required. A temporary live-provider outage blocks a new release rather than replacing
+the previous one.
 Upstream binaries/resources are otherwise preserved; full licensing: licenses/.
 Internal helper is a standalone Node SEA with its full matching third-party licence.
 

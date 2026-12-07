@@ -74,7 +74,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci --ignore-scripts --no-fund
-      - run: python scripts/ci-run.py node --test tests/patch-desktop.test.mjs tests/free-router.test.mjs tests/free-runtime.test.mjs
+      - run: python scripts/ci-run.py node --test tests/patch-desktop.test.mjs tests/free-router.test.mjs tests/free-runtime.test.mjs tests/free-cloud.test.mjs
       - if: runner.os == 'Linux'
         name: Check live free-model catalogue schemas (metadata only, no model calls or keys)
         run: python scripts/ci-run.py node scripts/check-free-catalogues.mjs
@@ -162,11 +162,11 @@ jobs:
               out.write(f'path={package.as_posix()}\n')
           PY
       - if: runner.os == 'Linux'
-        name: CLI, authenticated web API and real Electron/Xvfb smoke-test
-        timeout-minutes: 5
-        run: python scripts/ci-run.py xvfb-run -a python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
+        name: Real free cloud/tool generation, CLI, API and Electron/Xvfb checks
+        timeout-minutes: 9
+        run: python scripts/ci-run.py xvfb-run -a python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop --cloud
       - if: runner.os != 'Linux'
-        name: CLI, authenticated web API and real Electron smoke-test
+        name: CLI, API and Electron smoke checks
         timeout-minutes: 5
         run: python scripts/ci-run.py python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
       - name: Upload verified files to the draft Release and verify GitHub digests

@@ -1,0 +1,55 @@
+import base64
+import io
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+spec_path = ROOT / "scripts" / "verify-portable.py"
+sys.path.insert(0, str(ROOT / "packaging"))
+import importlib.util
+
+spec = importlib.util.spec_from_file_location("verify_portable", spec_path)
+verify = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(verify)
+
+
+class VerifyPortableTests(unittest.TestCase):
+    def test_real_desktop_config_probe_authenticates_only_to_loopback_and_checks_virtual_model(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pkg = pathlib.Path(temp)
+            registration = pkg / "state/opencode/service.json"
+            registration.parent.mkdir(parents=True)
+            registration.write_text(json.dumps({"url": "http://127.0.0.1:14567", "password": "local-only-pass"}))
+            body = json.dumps([
+                {"info": {
+                    "model": {"providerID": "portable-free", "model": "auto"},
+                    "providers": {"portable-free": {"name": "Auto Free"}},
+                }}
+            ]).encode()
+
+            def response(request, timeout):
+                self.assertEqual(timeout, 4)
+                self.assertEqual(request.get_header("Authorization"), "Basic " + base64.b64encode(b"opencode:local-only-pass").decode())
+                self.assertIn("/api/config?", request.full_url)
+                self.assertIn("location%5Bdirectory%5D=", request.full_url)
+                return io.BytesIO(body)
+
+            with patch.object(verify, "urlopen", side_effect=response):
+                self.assertTrue(verify.desktop_service_has_free_model(pkg, pkg))
+
+    def test_desktop_config_probe_refuses_non_loopback_registration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pkg = pathlib.Path(temp)
+            registration = pkg / "state/opencode/service.json"
+            registration.parent.mkdir(parents=True)
+            registration.write_text(json.dumps({"url": "http://example.com:14567", "password": "must-not-leak"}))
+            with patch.object(verify, "urlopen", side_effect=AssertionError("must not send credentials remotely")):
+                self.assertFalse(verify.desktop_service_has_free_model(pkg, pkg))
+
+
+if __name__ == "__main__":
+    unittest.main()

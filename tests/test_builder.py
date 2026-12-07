@@ -23,7 +23,7 @@ spec = importlib.util.spec_from_file_location("portable_builder", ROOT / "packag
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 
-JS = b'''function prep(){delete process.env.XDG_STATE_HOME;Object.assign(process.env,{...shellEnv,OPENCODE_CLIENT:"desktop"});if(app.isPackaged)app.setAsDefaultProtocolClient("opencode");}'''
+JS = b'''function prep(){delete process.env.XDG_STATE_HOME;Object.assign(process.env,{...shellEnv,OPENCODE_CLIENT:"desktop"});if(app.isPackaged)app.setAsDefaultProtocolClient("opencode");}const probe=Effect.fn("BackgroundService.probe")(function*(){const service=yield* Effect.promise(takeSidecarProbe);return service;});function start(){const setup={client:{Service:{stop:()=>Promise.resolve(),ensure:()=>Promise.resolve()}}};return setup.client.Service.ensure({});}'''
 
 
 def make_asar(dest, files=None):
@@ -166,6 +166,8 @@ class BuilderTests(unittest.TestCase):
         report = builder.patch_desktop(file.parent, self.root / "work")
         self.assertEqual(report["environment"], 1)
         self.assertEqual(report["protocol"], 1)
+        self.assertEqual(report["service_probe"], 1)
+        self.assertEqual(report["service_ensure"], 1)
         self.assertEqual(native.read_bytes(), before)
         self.assertTrue(Asar(file).entries["addon.node"]["unpacked"])
 
@@ -219,6 +221,8 @@ class BuilderTests(unittest.TestCase):
         self.assertTrue(manifest["free_router"]["offline_self_test"])
         self.assertEqual((pkg / "free-router.path").read_text(), "bin/portable-free\n")
         self.assertEqual(manifest["patches"]["environment"], 1)
+        self.assertEqual(manifest["patches"]["service_probe"], 1)
+        self.assertEqual(manifest["patches"]["service_ensure"], 1)
         self.assertFalse((pkg / "bin/app/resources/app-update.yml").exists())
         self.assertIn(b"__ocPortableRoot", Asar(pkg / "bin/app/resources/app.asar").read("out/main/index.js"))
         self.assertFalse(list((pkg / "data").iterdir()))
