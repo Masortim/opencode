@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, copyFile, readFile, rm, symlink, writeFile } from "node
 import path from "node:path"
 import os from "node:os"
 import { fileURLToPath } from "node:url"
-import { appPath, control, identity, cliArguments } from "../free-router/runtime.mjs"
+import { appPath, control, identity, cliArguments, stopManagedService } from "../free-router/runtime.mjs"
 import { DEFAULTS } from "../free-router/router.mjs"
 
 const entry = fileURLToPath(new URL("../free-router/entry.mjs", import.meta.url))
@@ -102,7 +102,26 @@ test("internal paths and remote-server bypass are rejected without shell evaluat
 })
 
 
+test("free-stop calls only the service registered in the portable XDG state directory", { timeout: 15000 }, async (t) => {
+  const root = await packageRoot(t)
+  const registration = path.join(root, "state", "opencode", "service.json")
+  assert.equal(await stopManagedService(root, async () => { throw new Error("must not run without a registration") }), false)
+  await mkdir(path.dirname(registration), { recursive: true })
+  await writeFile(registration, JSON.stringify({ version: "2.4.5", pid: 12345 }))
+  let observed
+  assert.equal(await stopManagedService(root, async (executable, args, env) => {
+    observed = { executable, args, env }
+    await rm(registration)
+    return 0
+  }), true)
+  assert.equal(observed.executable, path.join(root, "bin", "stub" + (process.platform === "win32" ? ".exe" : "")))
+  assert.deepEqual(observed.args, ["service", "stop"])
+  assert.equal(observed.env.XDG_STATE_HOME, path.join(root, "state"))
+  assert.equal(observed.env.OPENCODE_CONFIG_CONTENT, undefined)
+  assert.equal(observed.env.OPENROUTER_API_KEY, undefined)
+})
+
 test("private CLI server flags do not break local utility commands", () => {
-  for (const args of [["debug", "paths"], ["--log-level", "debug", "debug", "paths"], ["--version"], ["service", "status"], ["run", "--help"]]) assert.deepEqual(cliArguments(args), args)
+  for (const args of [["debug", "paths"], ["--log-level", "debug", "debug", "paths"], ["--version"], ["service", "status"], ["service", "stop"], ["run", "--help"]]) assert.deepEqual(cliArguments(args), args)
   for (const args of [[], ["run", "hello"], ["debug", "config"], ["models"], ["auth", "list"]]) assert.deepEqual(cliArguments(args), ["--standalone", ...args])
 })

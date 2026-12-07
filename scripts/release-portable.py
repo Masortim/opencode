@@ -95,16 +95,20 @@ No automatic replay after content/tool-call output has started. Text + JSON func
 
 Enabling routing allows conversation history, code and tool results to be sent to any selected provider during failover;
 review their privacy/retention terms before consenting. Keys are plaintext portable configuration (POSIX mode 0600;
-Windows folder/account ACLs still matter). Close OpenCode before moving its folder; `--free-stop` stops the routing helper.
+Windows folder/account ACLs still matter). Close OpenCode before moving its folder; `--free-stop` stops the package-local CLI service and routing helper.
 The router stops after about 20 idle seconds without launchers/requests; background tasks require an open portable launcher.
-Auto Free blocks ordinary other model providers and built-in cloud web-search via process-local policy, but is **not**
-a billing/OS sandbox for arbitrary plugins/tools, user/organization policy overrides, or explicit remote clients.
+The desktop refreshes its portable CLI background service from the current launch config (with PTY handoff); `--free-stop`
+stops that package-scoped service and router before moving the folder. Auto Free blocks ordinary other model providers
+and built-in cloud web-search via process-local policy, but is **not** a billing/OS sandbox for arbitrary plugins/tools,
+user/organization policy overrides, or explicit remote clients.
 
-Checks before publication: unit/integration tests on all three OSes; extract the actual archive;
-real CLI version and data paths; live public catalogue metadata (no generation); native helper self-test;
-real OpenCode CLI → router → mocked 429 → mocked model-specific 400 → free-provider SSE fixture + actual safe glob-tool round trip;
-bundled web UI/JS and authenticated API; Electron process/profile smoke-test (Xvfb on Linux).
-Model responses and quota exhaustion are **offline fixtures**, not authenticated cloud quota tests. No paid model call was made.
+Checks before publication: unit/integration tests on all three OSes; extract each actual archive;
+real CLI version and data paths; native helper self-test; actual CLI → router → mocked quota 429 → mocked model-specific 400 →
+free-provider SSE fixture + safe tool round trip; bundled web UI/JS and authenticated API; Electron process/profile smoke-test.
+On Linux, the packaged CLI must also complete one keyless request to the public OpenCode free-model service, read a random
+synthetic proof file through its real tool path and return the proof in its final answer. A failed/unavailable live check
+blocks publication and preserves the preceding release. Other provider responses and quota exhaustion remain **offline
+fixtures**; this does not test OpenRouter credentials or guarantee future third-party availability. No paid model call is made.
 
 Configuration, sessions, databases, cache and Electron profile stay next to the application.
 This is not an OS sandbox: Git/SSH, plugins, projects and OS keychains are not virtualized.
@@ -201,7 +205,8 @@ def publish(repo, tag):
 def abort(repo, tag):
     current = release(repo, tag)
     if current["draft"]:
-        command("release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag")
+        # Draft releases do not yet have a Git ref; --cleanup-tag makes gh report 422 after deletion.
+        command("release", "delete", tag, "--repo", repo, "--yes")
         print(f"Removed incomplete draft {tag}; published releases were not touched.")
 
 

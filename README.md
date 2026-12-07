@@ -63,7 +63,7 @@ NSIS payload во время сборки. На Linux извлекается т�
 ./run.sh --serve                  # явно выбранный локальный web-режим
 ./run.sh --free-settings          # настройка/отключение Auto Free
 ./run.sh --free-status            # каталог, последний выбор и cooldown (без генерации)
-./run.sh --free-stop              # остановить helper перед переносом папки
+./run.sh --free-stop              # остановить portable-сервис/helper перед переносом папки
 ```
 
 На Windows те же аргументы принимает `run.bat`, на Mac — `run.command`.
@@ -173,9 +173,10 @@ CLI использует отдельный сервер там, где upstream
    SHA-256 из GitHub Releases; npm tarball — по SHA-512 integrity.
    Версия, URL и хеши находятся в [`packaging/upstream-lock.json`](packaging/upstream-lock.json).
 2. Извлекает готовое Electron-приложение и уже включённый в него CLI.
-3. Применяет два небольших AST-патча к main-process JS в `app.asar`:
+3. Применяет fail-closed AST-патчи к main-process JS в `app.asar`:
    - восстанавливает `XDG_*` и временные каталоги после загрузки login-shell
-     environment, а также виртуальную конфигурацию Auto Free (upstream может их перезаписать, а на Windows удаляет `XDG_STATE_HOME`);
+     environment и сохраняет виртуальную конфигурацию Auto Free (upstream может перезаписать пути, а на Windows удалить `XDG_STATE_HOME`);
+   - при старте не публикует старый фоновый CLI-сервис и обновляет его с текущей конфигурацией только в состоянии этого portable-пакета, сохраняя PTY handoff;
    - отключает автоматическую регистрацию системного протокола `opencode:`.
    Патчи не зависят от минифицированных имён. Если ожидаемые места изменились,
    сборка останавливается, а не выпускает частично портативный пакет.

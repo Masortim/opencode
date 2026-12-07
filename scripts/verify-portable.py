@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Verify a packaged folder through its REAL launcher, optionally smoke-test web/GUI.
+"""Verify a packaged folder through its REAL launcher, optionally smoke-test web/GUI/cloud.
 
-No provider credentials or model calls required. Runtime data stays in the tested
-package; run against a disposable extracted archive, not a user's live profile.
+Default checks need no provider credentials or model calls. --cloud deliberately makes
+one bounded, keyless public-free-model generation/tool round trip. Runtime data stays
+in isolated temporary folders; run against a disposable extracted archive.
 """
 from __future__ import annotations
 
@@ -19,7 +20,9 @@ import sys
 import tempfile
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
+import ipaddress
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "packaging"))
@@ -114,6 +117,73 @@ def smoke_web(pkg, env, cwd):
         stop(process)
 
 
+def parse_cloud_report(output):
+    for line in reversed(output.splitlines()):
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and value.get("test") == "real-cli-live-free-cloud":
+            return value
+    return None
+
+
+def valid_cloud_report(proof):
+    return (isinstance(proof, dict) and proof.get("passed") is True and proof.get("live") is True
+            and proof.get("toolRoundTrip") is True and proof.get("finalAnswerReturnedProof") is True
+            and proof.get("noAccountKey") is True and proof.get("paidFallback") is False)
+
+
+def cloud_failure_details(proof, exit_code):
+    proof = proof if isinstance(proof, dict) else {}
+    catalogue = proof.get("catalogue") if isinstance(proof.get("catalogue"), dict) else {}
+    attempts = proof.get("attempts") if isinstance(proof.get("attempts"), list) else []
+    safe_attempts = []
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            continue
+        item = {key: attempt.get(key) for key in ("model", "status", "error") if key in attempt}
+        error = attempt.get("synthetic_error")
+        if isinstance(error, str):
+            item["synthetic_error"] = re.sub(r"[\x00-\x1f\x7f]", " ", error)[:500]
+        safe_attempts.append(item)
+    return {
+        "exitCode": exit_code,
+        "catalogue": {key: catalogue.get(key) for key in ("status", "eligible", "error") if key in catalogue},
+        "attempts": safe_attempts,
+        "toolRoundTrip": proof.get("toolRoundTrip") is True,
+        "finalAnswerReturnedProof": proof.get("finalAnswerReturnedProof") is True,
+    }
+
+
+def desktop_service_has_free_model(pkg, cwd):
+    registration = pkg / "state/opencode/service.json"
+    try:
+        service = json.loads(registration.read_text(encoding="utf-8"))
+        parsed = urlsplit(service.get("url", ""))
+        host = parsed.hostname or ""
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+        if parsed.scheme != "http" or not loopback or not parsed.port or not isinstance(service.get("password"), str):
+            return False
+        token = base64.b64encode(("opencode:" + service["password"]).encode()).decode()
+        query = urlencode({"location[directory]": str(cwd)})
+        request = Request(service["url"].rstrip("/") + "/api/config?" + query,
+                          headers={"Authorization": "Basic " + token})
+        with urlopen(request, timeout=4) as response:
+            entries = json.load(response)
+        return isinstance(entries, list) and any(
+            isinstance(entry, dict) and isinstance(entry.get("info"), dict)
+            and entry["info"].get("model") == {"providerID": "portable-free", "model": "auto"}
+            and "portable-free" in entry["info"].get("providers", {})
+            for entry in entries)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        # Only a boolean reaches CI logs; never include the local service password/config.
+        return False
+
+
 def smoke_desktop(pkg, env, cwd):
     if sys.platform.startswith("linux") and not (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
         raise ValueError("GUI smoke-test needs a display, e.g. xvfb-run -a python3 scripts/verify-portable.py ... --desktop")
@@ -127,16 +197,16 @@ def smoke_desktop(pkg, env, cwd):
             # compile-cache is created by the main process, not by the wrapper's mkdir.
             if (pkg / "desktop/compile-cache").is_dir():
                 ready_since = ready_since or time.monotonic()
-                if time.monotonic() - ready_since >= 10:
-                    print("  ok: Electron main process stayed alive and created the local desktop profile")
+                if time.monotonic() - ready_since >= 10 and desktop_service_has_free_model(pkg, cwd):
+                    print("  ok: Electron stayed alive; its real package-local CLI background service loaded portable-free/auto")
                     return
             time.sleep(0.5)
-        raise ValueError(f"Desktop did not create its portable profile: {output_of(log)[-3000:]}")
+        raise ValueError(f"Desktop did not create a live package-local service with the current Auto Free config: {output_of(log)[-3000:]}")
     finally:
         stop(process)
 
 
-def verify(pkg, web=False, desktop=False):
+def verify(pkg, web=False, desktop=False, cloud=False):
     pkg = pkg.resolve(strict=True)
     manifest = json.loads((pkg / "BUILD.json").read_text(encoding="utf-8"))
     for file in ("run.sh", "run.command", "run.bat", "run.ps1", "portable.ini", "portable.kind", "cli.path", "VERSION", "README.txt", "LICENSE", "licenses/opencode-MIT.txt", "free-router.path", "licenses/node-v22.22.3-LICENSE.txt"):
@@ -152,8 +222,9 @@ def verify(pkg, web=False, desktop=False):
         if not manifest.get("desktop"):
             raise ValueError("A desktop package must include a real Electron executable")
         patches = manifest["patches"]
-        if patches.get("environment") != 1 or patches.get("protocol") != 1:
-            raise ValueError("Required portable desktop patches are missing")
+        if (patches.get("environment") != 1 or patches.get("protocol") != 1
+                or patches.get("service_probe") != 1 or patches.get("service_ensure") != 1):
+            raise ValueError("Required portable desktop/environment/config-refresh patches are missing")
         resources = (pkg / manifest["cli"]).parent
         if (resources / "app-update.yml").exists():
             raise ValueError("Desktop updater feed must not be present in a portable build")
@@ -177,7 +248,10 @@ def verify(pkg, web=False, desktop=False):
         env = os.environ.copy()
         env.update(HOME=str(home), USERPROFILE=str(home), OPENCODE_PORT="0", OPENCODE_PORTABLE_NONINTERACTIVE="1",
                    TMPDIR=str(pkg / "tmp"), TMP=str(pkg / "tmp"), TEMP=str(pkg / "tmp"))
-        for key in ("OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"):
+        for key in list(env):
+            if re.search(r"(?:API_KEY|TOKEN|PASSWORD|SECRET)", key, re.IGNORECASE):
+                env.pop(key, None)
+        for key in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"):
             env.pop(key, None)
         command = launcher(pkg) + ["--cli"]
         version = subprocess.check_output(command + ["--version"], env=env, cwd=home, text=True, timeout=30).strip()
@@ -198,6 +272,15 @@ def verify(pkg, web=False, desktop=False):
             if not json.loads(tested).get("passed"):
                 raise ValueError("Native free router diagnostic failed")
         print("  ok: shipped helper + real OpenCode CLI -> mocked provider quota 429 -> free-provider SSE response")
+        if cloud:
+            result = subprocess.run([str(helper), "--cloud-test", str(pkg / manifest["cli"])], env=env, cwd=home,
+                                    text=True, capture_output=True, timeout=210)
+            proof = parse_cloud_report(result.stdout)
+            if result.returncode != 0 or not valid_cloud_report(proof):
+                details = cloud_failure_details(proof, result.returncode)
+                raise ValueError("Actual public free-cloud/tool/answer generation was not verified; keep the previous release; diagnostic="
+                                 + json.dumps(details, sort_keys=True))
+            print("  ok: REAL public free cloud + actual CLI read-tool-and-answer round trip: " + json.dumps(proof))
         # Enable the default overlay for the ordinary launcher/web/desktop smokes too.
         (pkg / "config/portable-free.json").write_text(json.dumps({"version": 1, "enabled": True,
             "providers": {"opencode": True, "openrouter": False}, "preferred": [], "openrouterKey": ""}), encoding="utf-8")
@@ -226,9 +309,10 @@ def main():
     parser.add_argument("package", type=Path)
     parser.add_argument("--web", action="store_true", help="Start real server and verify HTML/JS/authenticated API")
     parser.add_argument("--desktop", action="store_true", help="Start real Electron app (requires GUI/Xvfb)")
+    parser.add_argument("--cloud", action="store_true", help="Require actual keyless cloud generation + a safe real-CLI read-tool round trip")
     args = parser.parse_args()
     try:
-        verify(args.package, args.web, args.desktop)
+        verify(args.package, args.web, args.desktop, args.cloud)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
