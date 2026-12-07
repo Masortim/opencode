@@ -1,0 +1,41 @@
+name: Watch upstream releases
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if this upstream version is already published"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.upstream.outputs.version }}
+      needed: ${{ steps.upstream.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compare latest complete stable upstream release with our published Release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/refresh-upstream.py --check
+
+  rebuild:
+    needs: check
+    if: needs.check.outputs.needed == 'true' || inputs.force == true
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-portable.yml
+    with:
+      upstream_version: ${{ needs.check.outputs.version }}
