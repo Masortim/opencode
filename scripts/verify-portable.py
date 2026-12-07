@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -138,7 +139,7 @@ def smoke_desktop(pkg, env, cwd):
 def verify(pkg, web=False, desktop=False):
     pkg = pkg.resolve(strict=True)
     manifest = json.loads((pkg / "BUILD.json").read_text(encoding="utf-8"))
-    for file in ("run.sh", "run.command", "run.bat", "run.ps1", "portable.ini", "portable.kind", "cli.path", "VERSION", "README.txt", "LICENSE", "licenses/opencode-MIT.txt"):
+    for file in ("run.sh", "run.command", "run.bat", "run.ps1", "portable.ini", "portable.kind", "cli.path", "VERSION", "README.txt", "LICENSE", "licenses/opencode-MIT.txt", "free-router.path", "licenses/node-v22.22.3-LICENSE.txt"):
         if not (pkg / file).is_file():
             raise ValueError(f"Missing package file: {file}")
     for directory in ("data", "config", "cache", "state", "desktop", "session", "tmp", "workspace"):
@@ -157,7 +158,6 @@ def verify(pkg, web=False, desktop=False):
         if (resources / "app-update.yml").exists():
             raise ValueError("Desktop updater feed must not be present in a portable build")
         archive = Asar(resources / "app.asar")
-        import hashlib
         if hashlib.sha256(archive.header_string).hexdigest() != patches["asar_header_sha256"]:
             raise ValueError("Patched ASAR header does not match BUILD.json")
         print("  ok: real Electron desktop payload, environment/protocol patches, updater disabled")
@@ -165,10 +165,18 @@ def verify(pkg, web=False, desktop=False):
         if desktop:
             raise ValueError("This is a browser-only package; cannot pass a desktop smoke-test")
         print("  note: browser-only package; this does NOT verify Electron desktop")
+    free = manifest.get("free_router", {})
+    helper = pkg / (pkg / "free-router.path").read_text(encoding="ascii").strip()
+    if (not helper.is_file() or free.get("executable") != helper.relative_to(pkg).as_posix()
+            or free.get("sha256") != hashlib.sha256(helper.read_bytes()).hexdigest()
+            or free.get("target") != manifest["target"] or free.get("node") != "22.22.3"):
+        raise ValueError("Bundled native free router provenance/hash/target mismatch")
+    print("  ok: bundled native Auto Free helper, target/hash and full Node licence")
     with tempfile.TemporaryDirectory(prefix="opencode-verify-", ignore_cleanup_errors=True) as temp:
         home = Path(temp)
         env = os.environ.copy()
-        env.update(HOME=str(home), USERPROFILE=str(home), OPENCODE_PORT="0")
+        env.update(HOME=str(home), USERPROFILE=str(home), OPENCODE_PORT="0", OPENCODE_PORTABLE_NONINTERACTIVE="1",
+                   TMPDIR=str(pkg / "tmp"), TMP=str(pkg / "tmp"), TEMP=str(pkg / "tmp"))
         for key in ("OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"):
             env.pop(key, None)
         command = launcher(pkg) + ["--cli"]
@@ -184,10 +192,28 @@ def verify(pkg, web=False, desktop=False):
             if not Path(value.strip()).resolve().is_relative_to(pkg):
                 raise ValueError(f"{key} leaked outside the portable folder: {value}")
         print("  ok: real launcher keeps data/config/cache/state/tmp inside package")
-        if web:
-            smoke_web(pkg, env, home)
-        if desktop:
-            smoke_desktop(pkg, env, home)
+        for switch in ("--self-test", "--integration-test"):
+            argv = [str(helper), switch] + ([str(pkg / manifest["cli"])] if switch == "--integration-test" else [])
+            tested = subprocess.check_output(argv, env=env, cwd=home, text=True, timeout=100)
+            if not json.loads(tested).get("passed"):
+                raise ValueError("Native free router diagnostic failed")
+        print("  ok: shipped helper + real OpenCode CLI -> mocked provider quota 429 -> free-provider SSE response")
+        # Enable the default overlay for the ordinary launcher/web/desktop smokes too.
+        (pkg / "config/portable-free.json").write_text(json.dumps({"version": 1, "enabled": True,
+            "providers": {"opencode": True, "openrouter": False}, "preferred": [], "openrouterKey": ""}), encoding="utf-8")
+        try:
+            settings = subprocess.check_output(command + ["debug", "config"], env=env, cwd=home, text=True, timeout=45)
+            entries = json.loads(settings)
+            if not isinstance(entries, list) or not any(entry.get("info", {}).get("model") == {"providerID": "portable-free", "model": "auto"}
+                    and "portable-free" in entry.get("info", {}).get("providers", {}) for entry in entries):
+                raise ValueError("Real OpenCode launcher did not receive the Auto Free provider/default config")
+            print("  ok: real launcher injects the built-in OpenCode v2 virtual provider/default model")
+            if web:
+                smoke_web(pkg, env, home)
+            if desktop:
+                smoke_desktop(pkg, env, home)
+        finally:
+            subprocess.run(launcher(pkg) + ["--free-stop"], env=env, cwd=home, check=True, timeout=15)
         for pattern in (".local/**/opencode", ".config/**/opencode*", ".cache/**/opencode*", "AppData/**/opencode*"):
             if list(home.glob(pattern)):
                 raise ValueError(f"OpenCode data leaked into the test HOME: {pattern}")

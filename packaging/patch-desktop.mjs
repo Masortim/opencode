@@ -30,10 +30,10 @@ export function patchBundle(code) {
           const roots = Object.entries({ XDG_DATA_HOME: "data", XDG_CONFIG_HOME: "config", XDG_CACHE_HOME: "cache", XDG_STATE_HOME: "state" })
             .map(([key, value]) => `${key}:__ocPortableRoot+${JSON.stringify("/" + value)}`).join(",")
           const temporary = '__ocPortableTmp||__ocPortableRoot+"/tmp"'
-          const overrides = `{${roots},TMPDIR:${temporary},TMP:${temporary},TEMP:${temporary},OPENCODE_PORTABLE_TMP:${temporary},OPENCODE_DESKTOP_TEST_ROOT:__ocPortableRoot,OPENCODE_DISABLE_AUTOUPDATE:"1"}`
+          const overrides = `{${roots},TMPDIR:${temporary},TMP:${temporary},TEMP:${temporary},OPENCODE_PORTABLE_TMP:${temporary},OPENCODE_DESKTOP_TEST_ROOT:__ocPortableRoot,OPENCODE_DISABLE_AUTOUPDATE:"1",...(__ocPortableConfig===undefined?{}:{OPENCODE_CONFIG_CONTENT:__ocPortableConfig})}`
           const original = code.slice(node.start, node.end - 1)
           edits.push({ start: node.start, end: node.end,
-            text: `((__ocPortableRoot,__ocPortableTmp)=>${original},__ocPortableRoot?${overrides}:{ }))(process.env.OPENCODE_DESKTOP_TEST_ROOT,process.env.OPENCODE_PORTABLE_TMP)` })
+            text: `((__ocPortableRoot,__ocPortableTmp,__ocPortableConfig)=>${original},__ocPortableRoot?${overrides}:{ }))(process.env.OPENCODE_DESKTOP_TEST_ROOT,process.env.OPENCODE_PORTABLE_TMP,process.env.OPENCODE_CONFIG_CONTENT)` })
         }
       }
       // Packaged upstream always registers the opencode: protocol, even when its disable env flag is set.

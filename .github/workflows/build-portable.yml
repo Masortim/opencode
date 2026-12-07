@@ -5,6 +5,17 @@ on:
     branches: [main, "arena/**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      upstream_version:
+        description: "Optional stable upstream tag (default: latest)"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      upstream_version:
+        required: false
+        type: string
+        default: ""
 
 # Superseded builds are cancelled; publishing/pruning also checks release age and ownership.
 concurrency:
@@ -15,6 +26,37 @@ permissions:
   contents: read
 
 jobs:
+  resolve:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.lock.outputs.version }}
+      lock_sha256: ${{ steps.lock.outputs.lock_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: lock
+        name: Resolve one complete upstream version for all native jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.upstream_version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python - <<'PYLOCK'
+          import hashlib, os, pathlib
+          lock = pathlib.Path('packaging/upstream-lock.json').read_bytes()
+          version = pathlib.Path('VERSION').read_text().strip()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"version={version}\nlock_sha256={hashlib.sha256(lock).hexdigest()}\n")
+          PYLOCK
+          elif [ -n "$REQUESTED_VERSION" ]; then
+            python scripts/refresh-upstream.py --version "$REQUESTED_VERSION"
+          else
+            python scripts/refresh-upstream.py
+          fi
+
   test:
     timeout-minutes: 10
     strategy:
@@ -26,19 +68,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "22.22.3"
           cache: npm
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: npm ci --ignore-scripts --no-fund
-      - run: node --test tests/patch-desktop.test.mjs
+      - run: python scripts/ci-run.py node --test tests/patch-desktop.test.mjs tests/free-router.test.mjs tests/free-runtime.test.mjs
+      - if: runner.os == 'Linux'
+        name: Check live free-model catalogue schemas (metadata only, no model calls or keys)
+        run: python scripts/ci-run.py node scripts/check-free-catalogues.mjs
       - run: python scripts/ci-run.py python -m unittest discover -s tests -p "test_*.py"
       - if: runner.os != 'Windows'
         run: bash tests/test-launcher.sh
 
   prepare:
-    needs: test
+    needs: [test, resolve]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -49,6 +94,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Use the resolved checksum lock
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
+          LOCK_SHA256: ${{ needs.resolve.outputs.lock_sha256 }}
+        run: python scripts/refresh-upstream.py --version "$UPSTREAM_VERSION" --expect-lock-sha256 "$LOCK_SHA256"
       - name: Create unpublished staging release (no Actions artifact storage)
         if: github.event_name != 'pull_request'
         id: release
@@ -57,7 +109,7 @@ jobs:
         run: python scripts/ci-run.py python scripts/release-portable.py prepare
 
   desktop:
-    needs: [test, prepare]
+    needs: [test, prepare, resolve]
     timeout-minutes: 20
     permissions:
       contents: write
@@ -82,12 +134,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "22.22.3"
           cache: npm
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: npm ci --ignore-scripts --no-fund
+      - name: Use exactly the resolver's version and metadata (no mixed-platform releases)
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
+          LOCK_SHA256: ${{ needs.resolve.outputs.lock_sha256 }}
+        run: python scripts/ci-run.py python scripts/refresh-upstream.py --version "$UPSTREAM_VERSION" --expect-lock-sha256 "$LOCK_SHA256"
       - name: Build native desktop (no browser fallback)
         run: python scripts/ci-run.py python packaging/build-portable.py --source github --os ${{ matrix.os }} --arch ${{ matrix.arch }}
       - name: Extract the actual distributable into a disposable test folder
@@ -104,11 +163,11 @@ jobs:
           PY
       - if: runner.os == 'Linux'
         name: CLI, authenticated web API and real Electron/Xvfb smoke-test
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: python scripts/ci-run.py xvfb-run -a python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
       - if: runner.os != 'Linux'
         name: CLI, authenticated web API and real Electron smoke-test
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: python scripts/ci-run.py python scripts/verify-portable.py "${{ steps.package.outputs.path }}" --web --desktop
       - name: Upload verified files to the draft Release and verify GitHub digests
         if: github.event_name != 'pull_request'

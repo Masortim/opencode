@@ -46,6 +46,13 @@ test("preserve Linux short IPC alias across shell environment merge", () => {
   assert.equal(process.env.XDG_STATE_HOME, "/a/deeply/nested/portable/state")
 })
 
+test("keep the virtual free provider config through an overriding login shell", () => {
+  const content = '{"model":"portable-free/auto","providers":{"portable-free":{"settings":{"apiKey":"local-only"}}}}'
+  const process = { env: { OPENCODE_DESKTOP_TEST_ROOT: "/portable", OPENCODE_CONFIG_CONTENT: content } }
+  vm.runInNewContext(patchBundle(source).code, { process, shellEnv: { OPENCODE_CONFIG_CONTENT: '{"model":"paid/model"}' }, app: { isPackaged: true } })
+  assert.equal(process.env.OPENCODE_CONFIG_CONTENT, content)
+})
+
 test("minified/computed property names and unrelated Object.assign calls", () => {
   const input = 'let a=Object.assign({},x);Object["assign"](process["env"],{...b,"OPENCODE_CLIENT":"desktop"});p["setAsDefaultProtocolClient"]("opencode");'
   const result = patchBundle(input)
