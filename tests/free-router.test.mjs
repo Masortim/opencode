@@ -24,6 +24,13 @@ async function setup(t, { complete = () => textResponse(), samples = fixtures(),
   const ask = (body = {}, moreHeaders = {}) => fetch(router.baseURL + "/v1/chat/completions", { method: "POST", headers: { ...headers, ...moreHeaders }, body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "fixture prompt, not to be logged" }], ...body }) })
   return { root, router, calls, ask, headers }
 }
+async function waitFor(condition) {
+  const deadline = Date.now() + 2000
+  while (!condition()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for concurrent router requests")
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
 
 test("strict free prices: require explicit zero for input/output and every billed dimension", () => {
   assert.equal(openRouterFree({ prompt: "0", completion: "0.000", image: "0", request: "0" }), true)
@@ -101,6 +108,110 @@ test("a stale catalogue entry marked model unavailable is cooled for an hour, no
   assert.ok(s.router.state.models["opencode/fixture-free"].until >= now + 3600000)
   assert.equal((await s.ask()).status, 503)
   assert.equal(s.calls.length, 1)
+})
+
+test("concurrent completions wait for an unavailable-model cooldown before retrying", async (t) => {
+  let started
+  const upstreamStarted = new Promise((resolve) => { started = resolve })
+  let release
+  const upstreamGate = new Promise((resolve) => { release = resolve })
+  const s = await setup(t, {
+    config: config({ providers: { opencode: true, openrouter: false }, preferred: ["opencode/fixture-free"] }),
+    complete: async () => {
+      started()
+      await upstreamGate
+      return Response.json({ error: { message: "Upstream request failed: Model is unavailable." } }, { status: 400 })
+    },
+  })
+  const first = s.ask()
+  await upstreamStarted
+  const second = s.ask()
+  const responses = Promise.all([first, second])
+  try {
+    await waitFor(() => s.router.activeRequests === 2)
+    await new Promise((resolve) => setImmediate(resolve))
+  } finally {
+    release()
+  }
+  const [a, b] = await responses
+  assert.equal(a.status, 503)
+  assert.equal(b.status, 503)
+  assert.equal(s.calls.length, 1, "only one concurrent call should reach the unavailable model")
+  assert.match(s.router.state.models["opencode/fixture-free"].reason, /model_unavailable/)
+})
+
+test("provider-wide quota cooldown prevents concurrent attempts to a different model", async (t) => {
+  const samples = compatibilityFixtures()
+  const template = samples.opencode.opencode.models["fixture-free"]
+  const narrow = structuredClone(template)
+  narrow.api["chat-completions"].capabilities.temperature = false
+  samples.opencode.opencode.models = { "narrow-free": narrow, "wide-free": structuredClone(template) }
+  let started
+  const upstreamStarted = new Promise((resolve) => { started = resolve })
+  let release
+  const upstreamGate = new Promise((resolve) => { release = resolve })
+  const s = await setup(t, {
+    samples,
+    config: config({ providers: { opencode: true, openrouter: false }, preferred: ["opencode/narrow-free", "opencode/wide-free"] }),
+    complete: async () => {
+      started()
+      await upstreamGate
+      return Response.json({ error: { message: "Free usage limit reached. Free models work in OpenCode." } }, { status: 429 })
+    },
+  })
+  const first = s.ask({ temperature: 0.2 })
+  await upstreamStarted
+  const second = s.ask()
+  const responses = Promise.all([first, second])
+  try {
+    await waitFor(() => s.router.activeRequests === 2)
+    await new Promise((resolve) => setImmediate(resolve))
+  } finally {
+    release()
+  }
+  const [a, b] = await responses
+  assert.equal(a.status, 503)
+  assert.equal(b.status, 503)
+  assert.equal(s.calls.length, 1, "a provider-wide quota must block other models in the same provider")
+  assert.equal(s.calls[0].body.model, "wide-free", "the first request must select the only temperature-capable model")
+  assert.match(s.router.state.providers.opencode.reason, /provider_rate_limit/)
+})
+
+test("a successful provider reservation releases after the first response so concurrent CLI requests can proceed", async (t) => {
+  let started
+  const upstreamStarted = new Promise((resolve) => { started = resolve })
+  let release
+  const upstreamGate = new Promise((resolve) => { release = resolve })
+  let running = 0
+  let maxRunning = 0
+  const s = await setup(t, {
+    config: config({ providers: { opencode: true, openrouter: false }, preferred: ["opencode/fixture-free"] }),
+    complete: async () => {
+      running++
+      maxRunning = Math.max(maxRunning, running)
+      if (running === 1) {
+        started()
+        await upstreamGate
+      }
+      running--
+      return textResponse()
+    },
+  })
+  const first = s.ask()
+  await upstreamStarted
+  const second = s.ask()
+  const responses = Promise.all([first, second])
+  try {
+    await waitFor(() => s.router.activeRequests === 2)
+    await new Promise((resolve) => setImmediate(resolve))
+  } finally {
+    release()
+  }
+  const [a, b] = await responses
+  assert.equal(a.status, 200)
+  assert.equal(b.status, 200)
+  assert.equal(s.calls.length, 2, "a successful model remains available to the next request")
+  assert.equal(maxRunning, 1, "model requests should not overlap before the first response is classified")
 })
 
 test("all free usage quotas exhausted: return a bounded error, persist cooldowns, never use a paid fallback", async (t) => {

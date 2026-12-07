@@ -68,9 +68,45 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
   const cache = new Map(); const loading = new Map()
   let last = null; let lastError = null; let active = 0; let settingsSerial = 0; let touchedAt = now()
   const leases = new Map()
+  // Multiple CLI requests (for example the main response and a session title) can
+  // race through the same provider before a model/provider cooldown is recorded.
+  // Serialize each provider's initial response so those cooldowns take effect first.
+  const inFlightProviders = new Map()
   const hasKey = () => Boolean(settings.openrouterKey || env.OPENROUTER_API_KEY)
   const providerEnabled = (id) => settings.providers[id] && (id !== "openrouter" || hasKey())
   const blocked = (model) => (state.providers[model.provider]?.until || 0) > now() || (state.models[`${model.provider}/${model.id}`]?.until || 0) > now()
+
+  async function reserveProvider(provider, signal) {
+    while (!signal.aborted) {
+      const current = inFlightProviders.get(provider)
+      if (!current) {
+        let unlock
+        const entry = { promise: new Promise((resolve) => { unlock = resolve }) }
+        inFlightProviders.set(provider, entry)
+        let released = false
+        return () => {
+          if (released) return
+          released = true
+          if (inFlightProviders.get(provider) === entry) inFlightProviders.delete(provider)
+          unlock()
+        }
+      }
+      const released = await new Promise((resolve) => {
+        const onAbort = () => {
+          signal.removeEventListener("abort", onAbort)
+          resolve(false)
+        }
+        const onRelease = () => {
+          signal.removeEventListener("abort", onAbort)
+          resolve(true)
+        }
+        signal.addEventListener("abort", onAbort, { once: true })
+        if (signal.aborted) return onAbort()
+        current.promise.then(onRelease)
+      })
+      if (!released) return
+    }
+  }
 
   async function catalogue(id) {
     if (!providerEnabled(id)) return []
@@ -138,70 +174,79 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
         if (abort.signal.aborted) return
         if (attempted.length >= 6) break
         if (blocked(model) || !providerEnabled(model.provider)) continue
-        if (!settings.enabled) return errorJSON(res, 403, "Auto Free was disabled; no further provider was contacted", "router_disabled")
-        attempted.push(`${model.provider}/${model.id}`)
-        const outgoing = requestFor(model, body, settings, env, req.headers)
-        let response
+        const releaseProvider = await reserveProvider(model.provider, abort.signal)
+        if (!releaseProvider) return
         try {
-          response = await fetchImpl(outgoing.url, { method: "POST", headers: outgoing.headers, body: JSON.stringify(outgoing.body),
-            signal: AbortSignal.any([abort.signal, AbortSignal.timeout(120000)]), redirect: "error" })
-        } catch {
-          if (abort.signal.aborted) return
-          await failed(model, 503, new Headers())
-          continue
-        }
-        if (!response.ok) {
-          let text = ""
-          try { text = await readText(response, 65536) } catch {}
-          if (await failed(model, response.status, response.headers, text)) return
-          continue
-        }
-        if (!body.stream || response.headers.get("content-type")?.includes("application/json")) {
-          let value
-          try { value = await readJSON(response, 8 * 1024 * 1024) } catch { await failed(model, 502, response.headers); continue }
-          if (value?.error) { if (await failed(model, 200, response.headers, value)) return; continue }
-          if (body.stream || !Array.isArray(value?.choices) || !value.choices.length) { await failed(model, 502, response.headers); continue }
-          last = { provider: model.provider, model: model.id, at: now() }
-          return json(res, 200, value, { "x-portable-free-model": attempted.at(-1) })
-        }
-        const reader = response.body?.getReader()
-        const prefix = []; let size = 0; let initialError; let initialChoice = false
-        // Hold complete SSE events before committing headers. Errors can be split across TCP
-        // chunks or preceded by keepalives. Once any choice is emitted, NEVER replay it.
-        try {
-          while (reader && size < 1024 * 1024 && !initialChoice && !initialError) {
-            const part = await reader.read()
-            if (part.done) break
-            prefix.push(Buffer.from(part.value)); size += part.value.byteLength
-            const events = Buffer.concat(prefix).toString("utf8").split(/\r?\n\r?\n/).slice(0, -1)
-            for (const event of events) {
-              const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n")
-              if (!data || data === "[DONE]") continue
-              const parsed = JSON.parse(data)
-              if (parsed.error) { initialError = parsed.error; break }
-              if (Array.isArray(parsed.choices) && parsed.choices.length) { initialChoice = true; break }
+          // A concurrent attempt may have cooled this model/provider while we waited.
+          if (blocked(model) || !providerEnabled(model.provider)) continue
+          if (!settings.enabled) return errorJSON(res, 403, "Auto Free was disabled; no further provider was contacted", "router_disabled")
+          attempted.push(`${model.provider}/${model.id}`)
+          const outgoing = requestFor(model, body, settings, env, req.headers)
+          let response
+          try {
+            response = await fetchImpl(outgoing.url, { method: "POST", headers: outgoing.headers, body: JSON.stringify(outgoing.body),
+              signal: AbortSignal.any([abort.signal, AbortSignal.timeout(120000)]), redirect: "error" })
+          } catch {
+            if (abort.signal.aborted) return
+            await failed(model, 503, new Headers())
+            continue
+          }
+          if (!response.ok) {
+            let text = ""
+            try { text = await readText(response, 65536) } catch {}
+            if (await failed(model, response.status, response.headers, text)) return
+            continue
+          }
+          if (!body.stream || response.headers.get("content-type")?.includes("application/json")) {
+            let value
+            try { value = await readJSON(response, 8 * 1024 * 1024) } catch { await failed(model, 502, response.headers); continue }
+            if (value?.error) { if (await failed(model, 200, response.headers, value)) return; continue }
+            if (body.stream || !Array.isArray(value?.choices) || !value.choices.length) { await failed(model, 502, response.headers); continue }
+            last = { provider: model.provider, model: model.id, at: now() }
+            return json(res, 200, value, { "x-portable-free-model": attempted.at(-1) })
+          }
+          const reader = response.body?.getReader()
+          const prefix = []; let size = 0; let initialError; let initialChoice = false
+          // Hold complete SSE events before committing headers. Errors can be split across TCP
+          // chunks or preceded by keepalives. Once any choice is emitted, NEVER replay it.
+          try {
+            while (reader && size < 1024 * 1024 && !initialChoice && !initialError) {
+              const part = await reader.read()
+              if (part.done) break
+              prefix.push(Buffer.from(part.value)); size += part.value.byteLength
+              const events = Buffer.concat(prefix).toString("utf8").split(/\r?\n\r?\n/).slice(0, -1)
+              for (const event of events) {
+                const data = event.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n")
+                if (!data || data === "[DONE]") continue
+                const parsed = JSON.parse(data)
+                if (parsed.error) { initialError = parsed.error; break }
+                if (Array.isArray(parsed.choices) && parsed.choices.length) { initialChoice = true; break }
+              }
             }
+          } catch { /* malformed/closed stream, no content committed */ }
+          if (abort.signal.aborted) { await reader?.cancel().catch(() => {}); return }
+          if (!initialChoice) {
+            await reader?.cancel().catch(() => {})
+            if (await failed(model, initialError ? 200 : 502, response.headers, initialError || "")) return
+            continue
           }
-        } catch { /* malformed/closed stream, no content committed */ }
-        if (abort.signal.aborted) { await reader?.cancel().catch(() => {}); return }
-        if (!initialChoice) {
-          await reader?.cancel().catch(() => {})
-          if (await failed(model, initialError ? 200 : 502, response.headers, initialError || "")) return
-          continue
-        }
-        last = { provider: model.provider, model: model.id, at: now() }
-        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", "x-portable-free-model": attempted.at(-1) })
-        try {
-          if (!res.write(Buffer.concat(prefix))) await once(res, "drain", { signal: abort.signal })
-          while (true) {
-            const chunk = await reader.read()
-            if (chunk.done) break
-            if (!res.write(Buffer.from(chunk.value))) await once(res, "drain", { signal: abort.signal })
-          }
-          res.end()
-        } catch { res.destroy() }
-        finally { await reader.cancel().catch(() => {}) }
-        return // NEVER replay a partially emitted response or tool call on another model.
+          last = { provider: model.provider, model: model.id, at: now() }
+          // The model has produced a valid first event. Let another request start even
+          // while this response is still streaming; failures release only after cooldown.
+          releaseProvider()
+          res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", "x-portable-free-model": attempted.at(-1) })
+          try {
+            if (!res.write(Buffer.concat(prefix))) await once(res, "drain", { signal: abort.signal })
+            while (true) {
+              const chunk = await reader.read()
+              if (chunk.done) break
+              if (!res.write(Buffer.from(chunk.value))) await once(res, "drain", { signal: abort.signal })
+            }
+            res.end()
+          } catch { res.destroy() }
+          finally { await reader.cancel().catch(() => {}) }
+          return // NEVER replay a partially emitted response or tool call on another model.
+        } finally { releaseProvider() }
       }
       const until = [...Object.values(state.providers), ...Object.values(state.models)].map((v) => v.until).filter((v) => v > now()).sort((a, b) => a - b)[0]
       return errorJSON(res, 503, "No compatible free tool-capable model is available. Check provider keys, request compatibility and cooldowns; no paid fallback was attempted.", "free_pool_unavailable", { attempted, failures, retry_at: until ? new Date(Math.min(until, 8640000000000000)).toISOString() : null })
@@ -273,6 +318,7 @@ export async function startRouter({ root, config, fetchImpl = fetch, env = proce
   await once(server, "listening")
   const baseURL = `http://127.0.0.1:${server.address().port}`
   return { baseURL, token, settingsURL: `${baseURL}/ui#${token}`, candidates, get state() { return state }, get last() { return last },
+    get activeRequests() { return active },
     idle: () => {
       for (const [id, until] of leases) if (until <= now()) leases.delete(id)
       return !leases.size && !active && now() - touchedAt > 20000
