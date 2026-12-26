@@ -1,4 +1,7 @@
 import importlib.util
+import json as _json
+import struct as _struct
+import zipfile as _zipfile
 import io
 from pathlib import Path
 import shutil
@@ -168,6 +171,50 @@ class SourcePinTests(unittest.TestCase):
             cli_builder.load_source_pin(
                 {"source": {**source, "tarball_url": "https://example.invalid/x"}},
                 "anomalyco/opencode")
+
+
+
+
+def _fake_archive(entries):
+    index = {}
+    at = 0
+    for key, body in entries:
+        index[key] = [at, len(body)]
+        at += len(body)
+    raw_index = _json.dumps(index, separators=(",", ":")).encode()
+    return _struct.pack("<I", len(raw_index)) + raw_index + b"".join(body for _, body in entries)
+
+
+class CarveAppArchiveTests(unittest.TestCase):
+    ENTRIES = [("app.js", b"AAAA"), ("app_bg.wasm", b"WWWWWW"), ("boot.js", b"BB"),
+               ("index.html", b"<html>"), ("sub/font.woff2", b"FFFF")]
+
+    def test_carves_archive_embedded_in_binary(self):
+        blob = _fake_archive(self.ENTRIES)
+        binary = b"MZ" + b"\x00" * 100 + blob + b"TRAILER"
+        self.assertEqual(cli_builder.carve_app_archive(binary), blob)
+
+    def test_decoy_needle_before_real_archive_is_skipped(self):
+        blob = _fake_archive(self.ENTRIES)
+        decoy = b'garbage{"app_bg.wasm":[0,999999],"index.html":[0,1]}tail'
+        self.assertEqual(cli_builder.carve_app_archive(b"PRE" + decoy + blob), blob)
+
+    def test_missing_required_asset_fails_closed(self):
+        blob = _fake_archive([("app.js", b"AAAA")])
+        with self.assertRaisesRegex(ValueError, "not found"):
+            cli_builder.carve_app_archive(b"xx" + blob)
+
+    def test_no_archive_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "not found"):
+            cli_builder.carve_app_archive(b"plain binary without any archive")
+
+    def test_extract_web_assets_requires_cli_binary_in_zip(self):
+        with tempfile.TemporaryDirectory() as temp:
+            zip_path = Path(temp) / "opencode-windows-x64.zip"
+            with _zipfile.ZipFile(zip_path, "w") as archive:
+                archive.writestr("README.txt", "no cli here")
+            with self.assertRaisesRegex(ValueError, "exactly one CLI binary"):
+                cli_builder.extract_web_assets(zip_path, Path("bun"), Path(temp))
 
 
 if __name__ == "__main__":

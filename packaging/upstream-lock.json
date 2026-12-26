@@ -5,6 +5,10 @@
     "opencode-desktop-win-x64.exe": {
       "url": "https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-desktop-win-x64.exe",
       "sha256": "a1c01f9824289eab1dbf34abcf0baf4c96d2bfcca121eb4f81ae53109b0c120c"
+    },
+    "opencode-windows-x64.zip": {
+      "url": "https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-windows-x64.zip",
+      "sha256": "f0714eb89b2dc8390b75f1a739f7ac6bd1a873b046db6673672dd9d8d939f1c2"
     }
   },
   "source": {

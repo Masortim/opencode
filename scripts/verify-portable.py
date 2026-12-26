@@ -102,7 +102,12 @@ def verify(pkg):
     if not re.search(r"(?m)^PROXY=", ini):
         raise ValueError("portable.ini must ship a PROXY= setting so users can prescribe a proxy for provider connections")
     cli_exe = pkg / manifest["cli"]
-    if hashlib.sha256(cli_exe.read_bytes()).hexdigest() != cli_build.get("sha256"):
+    if cli_build.get("web_assets") not in (None, "official-cli-archive", "skipped"):
+        raise ValueError(f"Unexpected web_assets provenance in BUILD.json: {cli_build.get('web_assets')!r}")
+    cli_bytes = cli_exe.read_bytes()
+    if cli_build.get("web_assets") == "official-cli-archive" and b'"app_bg.wasm":[' not in cli_bytes:
+        raise ValueError("Rebuilt CLI does not embed the Rune Web bundle (app archive missing)")
+    if hashlib.sha256(cli_bytes).hexdigest() != cli_build.get("sha256"):
         raise ValueError("Packaged CLI binary does not match BUILD.json sha256")
     cli_version_file = cli_exe.parent / "opencode-cli.version"
     if not cli_version_file.is_file() \

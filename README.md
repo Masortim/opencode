@@ -207,7 +207,11 @@ feed) больше нет: портативные корни Rune-шелл бе�
 не запускает), а встроенный updater отключается тем же
 `OPENCODE_DISABLE_AUTOUPDATE=1`. CLI-бинарник рядом с desktop exe заменяется
 собранным из закреплённого upstream-source (`packaging/build-cli.py`) — с
-TLS-фолбэком и provider-retry из разделов выше; сам desktop остаётся
+TLS-фолбэком и provider-retry из разделов выше; web-бандл для браузерного
+`--serve` при этом не пересобирается из Rust/wasm-исходников, а вырезается из
+официального CLI-бинарника того же релиза (`opencode-windows-x64.zip`,
+второй закреплённый ассет в lock) и встраивается в пересобранный CLI через
+`OPENCODE_WEB_DIR` — сам desktop остаётся
 официальным бинарником, а provenance CLI фиксируется в `BUILD.json`
 (`cli_build`) и проверяется `scripts/verify-portable.py`. Вместо встроенного
 обновления работает самообновляльщик лаунчера `update.ps1` (см.
