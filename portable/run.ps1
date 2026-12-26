@@ -1,4 +1,6 @@
 # OpenCode Portable Windows launcher. PowerShell is built into Windows; no Node/Python needed.
+# Before starting the app it checks (throttled, see portable.ini) for a newer portable
+# release and updates the program files in place when one exists; see update.ps1.
 $ErrorActionPreference = 'Stop'
 $AppArgs = @($args)
 try {
@@ -12,12 +14,32 @@ try {
     }
     if ($CliOnly -notin @('0', '1')) { throw 'CLI_ONLY must be 0 or 1' }
     if ($CliOnly -eq '1') { $Mode = 'cli' }
-    if ($AppArgs.Count -gt 0) {
-        switch ($AppArgs[0]) {
-            '--cli'     { $Mode = 'cli'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
-            '--serve'   { $Mode = 'web'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
-            '--desktop' { $Mode = 'desktop'; $AppArgs = @($AppArgs | Select-Object -Skip 1) }
-            '--help-portable' { Write-Output 'Usage: run.bat [--desktop | --cli | --serve] [application arguments...]'; exit 0 }
+    $ForceUpdate = $false
+    $NoUpdate = $false
+    # Consume leading portable-only switches; stop at the first application argument
+    # (e.g. "--cli --version" or "--cli debug paths" keep their remaining arguments).
+    $ParsingPortable = $true
+    while ($ParsingPortable -and $AppArgs.Count -gt 0) {
+        $First = $AppArgs[0]
+        if ($First -eq '--cli') {
+            $Mode = 'cli'; $AppArgs = @($AppArgs | Select-Object -Skip 1)
+        } elseif ($First -eq '--serve') {
+            $Mode = 'web'; $AppArgs = @($AppArgs | Select-Object -Skip 1)
+        } elseif ($First -eq '--desktop') {
+            $Mode = 'desktop'; $AppArgs = @($AppArgs | Select-Object -Skip 1)
+        } elseif ($First -eq '--update') {
+            $ForceUpdate = $true; $NoUpdate = $false; $AppArgs = @($AppArgs | Select-Object -Skip 1)
+        } elseif ($First -eq '--no-update') {
+            $NoUpdate = $true; $ForceUpdate = $false; $AppArgs = @($AppArgs | Select-Object -Skip 1)
+        } elseif ($First -eq '--help-portable') {
+            Write-Output 'Usage: run.bat [--desktop | --cli | --serve] [--update | --no-update] [application arguments...]'
+            Write-Output '  --update     Check now for a newer portable release, update in place, then start'
+            Write-Output '  --no-update  Skip the portable self-update check for this launch'
+            exit 0
+        } elseif ($First -eq '--') {
+            $AppArgs = @($AppArgs | Select-Object -Skip 1); $ParsingPortable = $false
+        } else {
+            $ParsingPortable = $false
         }
     }
     if ($Mode -notin @('desktop', 'cli', 'web')) { throw 'Invalid portable mode' }
@@ -35,6 +57,8 @@ try {
     $env:APPDATA = "$Root\config"
     $env:LOCALAPPDATA = "$Root\config\Local"
     [void][IO.Directory]::CreateDirectory($env:LOCALAPPDATA)
+    # The app's own (upstream) auto-updater stays off; update.ps1 updates the whole
+    # portable package from this repository's releases instead.
     $env:OPENCODE_DISABLE_AUTOUPDATE = '1'
     Remove-Item Env:OPENCODE_TEST_ONBOARDING, Env:OPENCODE_DESKTOP_USER_DATA -ErrorAction SilentlyContinue
 
@@ -49,6 +73,72 @@ try {
         if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) { throw "Executable missing: $Relative" }
         return $Executable
     }
+    # Windows PowerShell 5's native-call marshaller drops empty arguments and embedded quotes.
+    # Use the documented CommandLineToArgvW escaping rules, without cmd.exe or shell evaluation.
+    function Quote-NativeArgument([string]$Value) {
+        $Escaped = [regex]::Replace($Value, '(\\*)"', '${1}${1}\"')
+        $Escaped = [regex]::Replace($Escaped, '(\\+)$', '${1}${1}')
+        return '"' + $Escaped + '"'
+    }
+
+    # Portable self-update, before the executables are resolved. Background checks run
+    # for interactive launches only (desktop, or bare "--cli" TUI): scripted CLI calls
+    # with arguments and "--serve" start the current build immediately. "--update"
+    # forces a check now; "--no-update" and OPENCODE_PORTABLE_NO_AUTOUPDATE=1 skip it;
+    # portable.ini AUTOUPDATE=0 disables background checks (handled inside update.ps1).
+    $ShouldUpdate = $false
+    if ($ForceUpdate) {
+        $ShouldUpdate = $true
+    } elseif (-not $NoUpdate) {
+        if ($Mode -eq 'desktop') { $ShouldUpdate = $true }
+        elseif ($Mode -eq 'cli' -and $AppArgs.Count -eq 0) { $ShouldUpdate = $true }
+    }
+    if ($ShouldUpdate) {
+        $UpdateScript = Join-Path $Root 'update.ps1'
+        if (Test-Path -LiteralPath $UpdateScript -PathType Leaf) {
+            . $UpdateScript
+            $UpdateResult = Invoke-PortableAutoUpdate -Root $Root -Explicit:$ForceUpdate
+            if ($UpdateResult.Updated) {
+                # Program files (including this launcher) were replaced; relaunch the
+                # new launcher instead of continuing with the old in-memory script.
+                Write-Host "[portable-update] Relaunching updated portable OpenCode $($UpdateResult.LatestVersion)..."
+                $RelaunchArgs = @()
+                if ($Mode -eq 'cli') { $RelaunchArgs += '--cli' }
+                elseif ($Mode -eq 'web') { $RelaunchArgs += '--serve' }
+                else { $RelaunchArgs += '--desktop' }
+                $RelaunchArgs += '--no-update'
+                $RelaunchArgs += $AppArgs
+                $PowerShellExe = $null
+                try { $PowerShellExe = (Get-Process -Id $PID).Path } catch { $PowerShellExe = $null }
+                if (-not $PowerShellExe) {
+                    $PowerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                }
+                $RelaunchInfo = New-Object System.Diagnostics.ProcessStartInfo
+                $RelaunchInfo.FileName = $PowerShellExe
+                $RelaunchInfo.UseShellExecute = $false
+                $RelaunchInfo.WorkingDirectory = (Get-Location).ProviderPath
+                $RelaunchInfo.Arguments = (@('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Root 'run.ps1')) + $RelaunchArgs | ForEach-Object { Quote-NativeArgument $_ }) -join ' '
+                $PreviousNoAutoUpdate = $env:OPENCODE_PORTABLE_NO_AUTOUPDATE
+                $env:OPENCODE_PORTABLE_NO_AUTOUPDATE = '1'
+                $RelaunchProcess = [System.Diagnostics.Process]::Start($RelaunchInfo)
+                try {
+                    $RelaunchProcess.WaitForExit()
+                    $RelaunchCode = $RelaunchProcess.ExitCode
+                } finally {
+                    $RelaunchProcess.Dispose()
+                    if ($null -eq $PreviousNoAutoUpdate) {
+                        Remove-Item Env:OPENCODE_PORTABLE_NO_AUTOUPDATE -ErrorAction SilentlyContinue
+                    } else {
+                        $env:OPENCODE_PORTABLE_NO_AUTOUPDATE = $PreviousNoAutoUpdate
+                    }
+                }
+                exit $RelaunchCode
+            }
+        } else {
+            [Console]::Error.WriteLine('OpenCode Portable: update.ps1 missing; skipping self-update check.')
+        }
+    }
+
     if ($Mode -eq 'desktop') {
         if (-not (Test-Path -LiteralPath "$Root\desktop.path")) { throw 'No Electron desktop bundled; rebuild this Windows package.' }
         $Executable = Read-AppPath 'desktop.path'
@@ -60,13 +150,6 @@ try {
             Write-Output 'Local server mode. Open the printed URL (username: opencode; password printed by server). Ctrl+C stops it.'
             $AppArgs = @('serve', '--hostname', '127.0.0.1', '--port', $Port) + $AppArgs
         }
-    }
-    # Windows PowerShell 5's native-call marshaller drops empty arguments and embedded quotes.
-    # Use the documented CommandLineToArgvW escaping rules, without cmd.exe or shell evaluation.
-    function Quote-NativeArgument([string]$Value) {
-        $Escaped = [regex]::Replace($Value, '(\\*)"', '${1}${1}\"')
-        $Escaped = [regex]::Replace($Escaped, '(\\+)$', '${1}${1}')
-        return '"' + $Escaped + '"'
     }
     $Info = New-Object System.Diagnostics.ProcessStartInfo
     $Info.FileName = $Executable

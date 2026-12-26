@@ -27,6 +27,11 @@ from asar import Asar
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "windows-x64"
 ASSET = "opencode-desktop-win-x64.exe"
+# Repository whose GitHub Releases ship the portable builds. The launcher's
+# self-updater (portable/update.ps1) follows its latest release; those releases
+# are themselves built automatically from official anomalyco/opencode releases
+# (see .github/workflows/auto-update.yml and scripts/check-upstream.py).
+PORTABLE_RELEASE_REPOSITORY = "Masortim/opencode"
 RUNTIME_DIRS = ("data", "config", "cache", "state", "desktop", "session", "tmp", "workspace")
 
 
@@ -206,7 +211,7 @@ def build(args) -> Path:
         pkg = work / name
         (pkg / "bin").mkdir(parents=True)
         desktop_path, cli_path, patches = install_native(asset, pkg, work, tool)
-        for file in ("run.bat", "run.ps1", "portable.ini", "README.txt"):
+        for file in ("run.bat", "run.ps1", "update.bat", "update.ps1", "portable.ini", "README.txt"):
             shutil.copy2(ROOT / "portable" / file, pkg / file)
         for directory in RUNTIME_DIRS:
             (pkg / directory).mkdir(mode=0o700)
@@ -216,8 +221,15 @@ def build(args) -> Path:
         (pkg / "cli.path").write_text(cli_path + "\n", encoding="ascii")
         (pkg / "desktop.path").write_text(desktop_path + "\n", encoding="ascii")
         manifest = {"upstream": lock["repository"], "version": version, "target": TARGET,
+                    # GitHub run identity, when built in Actions; the launcher compares
+                    # (version, build, build_attempt) so a same-version rebuild (e.g. a
+                    # launcher-only fix) still updates already-downloaded copies.
+                    "build": int(os.environ["GITHUB_RUN_NUMBER"]) if os.environ.get("GITHUB_RUN_NUMBER", "").isdigit() else 0,
+                    "build_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]) if os.environ.get("GITHUB_RUN_ATTEMPT", "").isdigit() else 0,
                     "kind": "desktop", "asset": entry["url"], "asset_checksum": entry["sha256"],
-                    "cli": cli_path, "desktop": desktop_path, "patches": patches}
+                    "cli": cli_path, "desktop": desktop_path, "patches": patches,
+                    "autoupdate": {"enabled": True, "repository": PORTABLE_RELEASE_REPOSITORY,
+                                   "asset": f"opencode-portable-{TARGET}.zip", "updater": "update.ps1"}}
         (pkg / "BUILD.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         pkg.rename(dest)
     if not args.no_archive:

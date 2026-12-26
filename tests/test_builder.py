@@ -181,6 +181,15 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(manifest["patches"]["environment"], 1)
         self.assertEqual(manifest["patches"]["consoleMessage"], 1)
         self.assertFalse((pkg / "bin/app/resources/app-update.yml").exists())
+        # Every built/released copy carries the launcher self-updater, on by default.
+        for shipped in ("update.ps1", "update.bat", "run.ps1", "run.bat"):
+            self.assertTrue((pkg / shipped).is_file(), shipped)
+        self.assertTrue(manifest["autoupdate"]["enabled"])
+        self.assertEqual(manifest["autoupdate"]["repository"], builder.PORTABLE_RELEASE_REPOSITORY)
+        self.assertEqual(manifest["autoupdate"]["updater"], "update.ps1")
+        self.assertIsInstance(manifest["build"], int)
+        self.assertIsInstance(manifest["build_attempt"], int)
+        self.assertIn("AUTOUPDATE=1", (pkg / "portable.ini").read_text())
         patched_archive = Asar(pkg / "bin/app/resources/app.asar")
         self.assertIn(b"__ocPortableRoot", patched_archive.read("out/main/index.js"))
         patched_logger = patched_archive.read("node_modules/electron-log/src/main/initialize.js")
