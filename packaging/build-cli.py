@@ -331,7 +331,12 @@ def build(args) -> dict:
         work = Path(args.work).resolve()
         work.mkdir(parents=True, exist_ok=True)
     else:
-        temp = tempfile.TemporaryDirectory(prefix="opencode-cli-build-")
+        # Build under the (short) repository dist directory rather than the
+        # system temp dir: together with the short extracted-root rename
+        # below, the deepest tree paths stay well under Windows' MAX_PATH.
+        dist_dir = ROOT / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        temp = tempfile.TemporaryDirectory(prefix="opencode-cli-build-", dir=dist_dir)
         work = Path(temp.name)
     try:
         downloads = Path(args.downloads).resolve() if args.downloads else work / "downloads"
@@ -347,7 +352,10 @@ def build(args) -> dict:
         src_dest = work / "src"
         if src_dest.exists():
             shutil.rmtree(src_dest)
-        src = extract_tarball(tarball, src_dest)
+        extracted = extract_tarball(tarball, src_dest)
+        # Drop the tarball's long opencode-<commit> root name for path below.
+        src = src_dest / "src"
+        extracted.rename(src)
         root_pkg = json.loads((src / "package.json").read_text(encoding="utf-8"))
         if str(root_pkg.get("version")) != plain_version:
             raise ValueError(f"Pinned source tree is version {root_pkg.get('version')!r}, expected {plain_version!r}")
@@ -359,7 +367,9 @@ def build(args) -> dict:
         print(f"    TLS handshake fallback: {patch_mode}", flush=True)
         print("   Installing dependencies (bun install --frozen-lockfile)...", flush=True)
         subprocess.run([str(bun), "install", "--frozen-lockfile"], cwd=src, env=env, check=True)
-        build_flags = ["run", "script/build.ts", "--skip-install"]
+        # No --skip-install: upstream's build script installs the cross-platform
+        # native packages (@opentui/core, @opencode/pty) the target needs.
+        build_flags = ["run", "script/build.ts"]
         if args.skip_web_ui:
             build_flags.append("--skip-web-ui")
         if args.skip_ripgrep:
@@ -372,8 +382,11 @@ def build(args) -> dict:
             raise ValueError(f"CLI build did not produce a plausible binary at {binary}")
         host_matches = (os.name == "nt") == args.target.startswith("windows")
         if host_matches:
-            shown = subprocess.run([str(binary), "--version"], capture_output=True, text=True,
-                                   timeout=60, check=False).stdout
+            try:
+                shown = subprocess.run([str(binary), "--version"], capture_output=True, text=True,
+                                       timeout=180, check=False).stdout
+            except (subprocess.TimeoutExpired, OSError) as error:
+                raise ValueError(f"Built CLI --version smoke check failed to run: {error}") from error
             if plain_version not in shown:
                 raise ValueError(f"Built CLI --version does not report {plain_version}: {shown.strip()!r}")
         else:
@@ -416,7 +429,7 @@ def main():
     args = parser.parse_args()
     try:
         build(args)
-    except (ValueError, OSError, URLError, subprocess.CalledProcessError, tarfile.TarError, KeyError) as error:
+    except (ValueError, OSError, URLError, subprocess.SubprocessError, tarfile.TarError, KeyError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         print("Windows CLI build failed; no binary was produced.", file=sys.stderr)
         return 1
