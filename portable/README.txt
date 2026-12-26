@@ -52,7 +52,11 @@ Proxy for provider connections:
   retried blindly. Empty PROXY (the default) changes nothing:
   system/shell proxy settings keep working as before. Credentials
   embedded in the proxy URL are stored in plaintext in portable.ini -
-  prefer credential-free local proxies.
+  prefer credential-free local proxies. Free-tier provider rate limits
+  (for example OpenRouter free models answering 429 "Provider returned
+  error"): the app retries them with a countdown for several minutes, and
+  if the provider pool stays saturated the final error shows the
+  provider's own explanation instead of the generic wrapper message.
 
 Network failures (ECONNRESET: socket connection closed unexpectedly):
   the launcher deliberately does not inject NODE_OPTIONS - packaged
