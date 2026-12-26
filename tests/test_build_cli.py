@@ -18,10 +18,14 @@ FALLBACK = (ROOT / "packaging" / "patches" / "tls-fallback.ts").read_text(encodi
 def make_tree(base: Path) -> Path:
     util = base / "packages/util/src/effect"
     core = base / "packages/core/src/effect/client-tls"
+    ai = base / "packages/ai/src"
     util.mkdir(parents=True)
     core.mkdir(parents=True)
+    ai.mkdir(parents=True)
     shutil.copy2(FIXTURES / "app-node-platform-2.4.5.ts", util / "app-node-platform.ts")
     shutil.copy2(FIXTURES / "client-tls.bun-2.4.5.ts", core / "client-tls.bun.ts")
+    shutil.copy2(FIXTURES / "provider-error-2.4.5.ts", ai / "provider-error.ts")
+    shutil.copy2(FIXTURES / "model-retry-2.4.5.ts", base / "packages/core/src/model-retry.ts")
     return base
 
 
@@ -61,6 +65,49 @@ class ApplyTlsPatchTests(unittest.TestCase):
     def test_incomplete_fallback_file_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             cli_builder.apply_tls_patch(self.root, "export {}")
+
+
+class ApplyProviderRetryPatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = make_tree(Path(self.temp.name))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_applies_provider_patch_to_pinned_tree(self):
+        self.assertEqual(cli_builder.apply_provider_retry_patch(self.root), "applied")
+        error = (self.root / "packages/ai/src/provider-error.ts").read_text()
+        retry = (self.root / "packages/core/src/model-retry.ts").read_text()
+        # The generic gateway wrapper message is replaced by the actionable
+        # metadata detail, and metadata retry-after feeds the schedule.
+        self.assertIn("providerMessageFromRaw(input)", error)
+        self.assertIn("retry_after_seconds", error)
+        self.assertIn("return new QuotaExceededError({ ...details, retryAfterMs })", error)
+        self.assertNotIn("message: input.message, body: input.rawBody", error)
+        # RateLimit/ProviderInternal get a bounded extra retry budget once the
+        # general allowance is spent (saturated shared free-tier pools).
+        self.assertIn("PROVIDER_WAIT_MAX_MS = 180_000", retry)
+        self.assertIn("providerWaitMs + gap > PROVIDER_WAIT_MAX_MS", retry)
+        self.assertIn('tag !== "RateLimit" && !(tag === "ProviderInternal" && requested !== undefined)', retry)
+
+    def test_second_run_detects_already_applied(self):
+        cli_builder.apply_provider_retry_patch(self.root)
+        self.assertEqual(cli_builder.apply_provider_retry_patch(self.root), "already-applied")
+
+    def test_tampered_anchor_fails_closed(self):
+        error = self.root / "packages/ai/src/provider-error.ts"
+        error.write_text(error.read_text().replace(
+            "return new QuotaExceededError({ ...details, retryAfterMs: input.retryAfterMs })",
+            "return new QuotaExceededError(details)"))
+        with self.assertRaisesRegex(ValueError, "matched 0"):
+            cli_builder.apply_provider_retry_patch(self.root)
+
+    def test_partial_patch_fails_closed(self):
+        error = self.root / "packages/ai/src/provider-error.ts"
+        error.write_text(error.read_text() + "\n// providerMessageFromRaw(input)\n")
+        with self.assertRaisesRegex(ValueError, "partially provider-retry-patched"):
+            cli_builder.apply_provider_retry_patch(self.root)
 
 
 class ExtractTarballTests(unittest.TestCase):

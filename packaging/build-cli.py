@@ -16,7 +16,13 @@ shared fetch) was closed unmerged by automated PR cleanup, so this script
 rebuilds the CLI from the pinned upstream release source with that fallback
 ported in (packaging/patches/tls-fallback.ts plus exact-match wiring), and
 packaging/build-portable.py embeds the result in place of the installer's
-CLI binary. The desktop/Electron shell remains the official binary.
+CLI binary. The desktop/Electron shell remains the official binary. The
+same rebuild carries a second exact-match patch (apply_provider_retry_patch)
+for gateways like OpenRouter that wrap upstream capacity failures as a
+generic "Provider returned error": it surfaces the actionable detail from
+the error metadata, honours metadata retry-after hints, and grants bounded
+extra retries when a shared upstream pool stays saturated past upstream's
+general retry allowance.
 
 Fail-closed like the rest of the pipeline: the source tarball is pinned by
 commit + sha256 in the lock, the Bun version must match the lock, the patch
@@ -103,6 +109,109 @@ export function sender(tls: Tls): Sender | undefined {
 }
 
 export * as ClientTls from "./client-tls.bun.js\""""
+
+
+# Provider-retry patch anchors (see apply_provider_retry_patch). Byte-identical
+# to the pinned v2.4.5 tree or the build fails closed.
+PROVIDER_ERROR_DETAILS_OLD = """export function classifyProviderFailure(input: ProviderFailure): AIError["reason"] {
+  const details = { message: input.message, body: input.rawBody, http: input.http, cause: input.cause }"""
+
+PROVIDER_ERROR_DETAILS_NEW = """// Gateways such as OpenRouter wrap upstream failures in a generic
+// "Provider returned error" message and put the actionable explanation
+// (upstream rate-limit reason, retry guidance) in error.metadata.raw;
+// surface that text instead of the generic wrapper.
+const providerRawDetail = (rawBody: string | undefined) => {
+  try {
+    const parsed = JSON.parse(rawBody ?? "") as { error?: { metadata?: { raw?: unknown; retry_after_seconds?: unknown } } }
+    return parsed?.error?.metadata
+  } catch {
+    return undefined
+  }
+}
+
+const providerMessageFromRaw = (input: ProviderFailure): string => {
+  if (!/^provider returned (?:an )?error$/i.test(input.message.trim())) return input.message
+  const raw = providerRawDetail(input.rawBody)?.raw
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : input.message
+}
+
+const providerRetryAfterMs = (input: ProviderFailure): number | undefined => {
+  if (input.retryAfterMs !== undefined) return input.retryAfterMs
+  const seconds = providerRawDetail(input.rawBody)?.retry_after_seconds
+  return typeof seconds === "number" && seconds > 0 ? seconds * 1000 : undefined
+}
+
+export function classifyProviderFailure(input: ProviderFailure): AIError["reason"] {
+  const details = { message: providerMessageFromRaw(input), body: input.rawBody, http: input.http, cause: input.cause }
+  const retryAfterMs = providerRetryAfterMs(input)"""
+
+PROVIDER_QUOTA_OLD = "return new QuotaExceededError({ ...details, retryAfterMs: input.retryAfterMs })"
+PROVIDER_QUOTA_NEW = "return new QuotaExceededError({ ...details, retryAfterMs })"
+
+PROVIDER_RATELIMIT_OLD = """    return new RateLimitError({
+      ...details,
+      retryAfterMs: input.retryAfterMs,
+      rateLimit: input.rateLimit,
+    })"""
+
+PROVIDER_RATELIMIT_NEW = """    return new RateLimitError({
+      ...details,
+      retryAfterMs,
+      rateLimit: input.rateLimit,
+    })"""
+
+PROVIDER_INTERNAL_OLD = """    return new ProviderInternalError({
+      ...details,
+      retryAfterMs: input.retryAfterMs,
+    })"""
+
+PROVIDER_INTERNAL_NEW = """    return new ProviderInternalError({
+      ...details,
+      retryAfterMs,
+    })"""
+
+RETRY_AFTER_MAX_OLD = 'const RETRY_AFTER_MAX = Duration.toMillis("15 minutes")'
+
+RETRY_AFTER_MAX_NEW = RETRY_AFTER_MAX_OLD + """
+
+/**
+ * Extra waiting granted after the general retry allowance is spent on a
+ * provider capacity failure (RateLimit/ProviderInternal): shared upstream
+ * pools behind gateways (e.g. free-tier models) stay saturated for minutes
+ * while still asking clients to retry shortly, so a few increasingly spaced
+ * attempts get about three more minutes before the error surfaces.
+ */
+const PROVIDER_WAIT_MAX_MS = 180_000"""
+
+POLICY_STATE_OLD = """  let attempt = 1
+  let timeouts = 0
+  return (input: Input) =>"""
+
+POLICY_STATE_NEW = """  let attempt = 1
+  let timeouts = 0
+  let providerWaitMs = 0
+  let providerRetries = 0
+  return (input: Input) =>"""
+
+POLICY_EXHAUSTED_OLD = """      if (!next) return undefined
+      const [, duration] = next"""
+
+POLICY_EXHAUSTED_NEW = """      if (!next) {
+        const tag = input.cause.reason._tag
+        const requested = retryAfter(input)
+        if (!input.retry) return undefined
+        if (tag !== "RateLimit" && !(tag === "ProviderInternal" && requested !== undefined)) return undefined
+        const gap = Math.max(
+          Math.min(30_000, 5_000 * 2 ** providerRetries),
+          requested === undefined ? 0 : Math.min(requested, 60_000),
+        )
+        if (providerWaitMs + gap > PROVIDER_WAIT_MAX_MS) return undefined
+        providerWaitMs += gap
+        providerRetries++
+        attempt++
+        return { attempt, delay: gap, retry: true }
+      }
+      const [, duration] = next"""
 
 
 def digest(file: Path, algorithm="sha256") -> str:
@@ -259,7 +368,7 @@ def extract_tarball(archive: Path, dest: Path) -> Path:
 def _replace_once(text: str, old: str, new: str, where: str) -> str:
     count = text.count(old)
     if count != 1:
-        raise ValueError(f"TLS patch anchor in {where} matched {count} times (expected exactly 1); "
+        raise ValueError(f"Patch anchor in {where} matched {count} times (expected exactly 1); "
                          "the pinned upstream tree changed - update packaging/build-cli.py anchors")
     return text.replace(old, new)
 
@@ -295,6 +404,53 @@ def apply_tls_patch(tree: Path, fallback_text: str) -> str:
             or "tlsFallbackFetch" not in core_file.read_text(encoding="utf-8") \
             or not new_file.is_file():
         raise ValueError("TLS patch verification failed after applying anchors")
+    return "applied"
+
+
+def apply_provider_retry_patch(tree: Path) -> str:
+    """Port the provider-error/retry resilience patch into the pinned tree.
+
+    Gateways such as OpenRouter answer capacity failures from a saturated
+    shared upstream pool with a generic "Provider returned error" body whose
+    actionable detail (rate-limit reason, retry_after_seconds) lives in
+    error.metadata - and those pools stay saturated for minutes, past
+    upstream's ~84s general retry allowance. The patch surfaces the real
+    reason as the error message, feeds metadata retry-after into the retry
+    schedule, and grants RateLimit/ProviderInternal failures a bounded
+    extra retry budget (see PROVIDER_WAIT_MAX_MS in model-retry.ts).
+
+    Returns "applied" when this build ported the patch, or
+    "already-applied" when the pinned tree already carries it.
+    """
+    error_file = tree / "packages/ai/src/provider-error.ts"
+    retry_file = tree / "packages/core/src/model-retry.ts"
+    for required in (error_file, retry_file):
+        if not required.is_file():
+            raise ValueError(f"Pinned source tree is missing {required.relative_to(tree)}; unsupported upstream layout")
+    error_text = error_file.read_text(encoding="utf-8")
+    retry_text = retry_file.read_text(encoding="utf-8")
+    error_patched = "providerMessageFromRaw(input)" in error_text
+    retry_patched = "PROVIDER_WAIT_MAX_MS" in retry_text and "providerWaitMs" in retry_text
+    error_unpatched = "message: input.message, body: input.rawBody" in error_text
+    retry_unpatched = "if (!next) return undefined" in retry_text
+    if error_patched and retry_patched and not error_unpatched and not retry_unpatched:
+        return "already-applied"
+    if error_patched or retry_patched or not error_unpatched or not retry_unpatched:
+        raise ValueError("Pinned source tree is only partially provider-retry-patched; refusing to build on an unexpected tree")
+    error_where = "packages/ai/src/provider-error.ts"
+    retry_where = "packages/core/src/model-retry.ts"
+    error_text = _replace_once(error_text, PROVIDER_QUOTA_OLD, PROVIDER_QUOTA_NEW, error_where)
+    error_text = _replace_once(error_text, PROVIDER_RATELIMIT_OLD, PROVIDER_RATELIMIT_NEW, error_where)
+    error_text = _replace_once(error_text, PROVIDER_INTERNAL_OLD, PROVIDER_INTERNAL_NEW, error_where)
+    error_text = _replace_once(error_text, PROVIDER_ERROR_DETAILS_OLD, PROVIDER_ERROR_DETAILS_NEW, error_where)
+    retry_text = _replace_once(retry_text, RETRY_AFTER_MAX_OLD, RETRY_AFTER_MAX_NEW, retry_where)
+    retry_text = _replace_once(retry_text, POLICY_STATE_OLD, POLICY_STATE_NEW, retry_where)
+    retry_text = _replace_once(retry_text, POLICY_EXHAUSTED_OLD, POLICY_EXHAUSTED_NEW, retry_where)
+    error_file.write_text(error_text, encoding="utf-8")
+    retry_file.write_text(retry_text, encoding="utf-8")
+    if "providerMessageFromRaw(input)" not in error_file.read_text(encoding="utf-8") \
+            or "PROVIDER_WAIT_MAX_MS" not in retry_file.read_text(encoding="utf-8"):
+        raise ValueError("Provider-retry patch verification failed after applying anchors")
     return "applied"
 
 
@@ -365,6 +521,8 @@ def build(args) -> dict:
         fallback_text = PATCH_FILE.read_text(encoding="utf-8")
         patch_mode = apply_tls_patch(src, fallback_text)
         print(f"    TLS handshake fallback: {patch_mode}", flush=True)
+        retry_patch_mode = apply_provider_retry_patch(src)
+        print(f"    Provider error/retry patch: {retry_patch_mode}", flush=True)
         print("   Installing dependencies (bun install --frozen-lockfile)...", flush=True)
         subprocess.run([str(bun), "install", "--frozen-lockfile"], cwd=src, env=env, check=True)
         # No --skip-install: upstream's build script installs the cross-platform
@@ -393,7 +551,8 @@ def build(args) -> dict:
             print("   Skipping --version smoke check (cross-built binary)", flush=True)
         summary = {"version": version, "target": args.target, "commit": pin["commit"],
                    "tarball_sha256": pin["tarball_sha256"], "bun_version": pin["bun_version"],
-                   "tls_patch": patch_mode, "sha256": digest(binary),
+                   "tls_patch": patch_mode, "provider_retry_patch": retry_patch_mode,
+                   "sha256": digest(binary),
                    "size": binary.stat().st_size}
         output = Path(args.output).resolve()
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -402,7 +561,7 @@ def build(args) -> dict:
         (output.with_name(output.name + ".build.json")).write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(f"==> CLI binary ready: {output} ({summary['size']} bytes)", flush=True)
-        print(f"    sha256 {summary['sha256']}  tls_patch={patch_mode}  commit={pin['commit'][:12]}", flush=True)
+        print(f"    sha256 {summary['sha256']}  tls_patch={patch_mode}  provider_retry_patch={retry_patch_mode}  commit={pin['commit'][:12]}", flush=True)
         return summary
     finally:
         if temp is not None:
