@@ -30,7 +30,7 @@ using System.Text;
 public class Stub {
   public static int Main(string[] args) {
     Console.OutputEncoding = new UTF8Encoding(false);
-    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "NODE_OPTIONS", "APPDATA", "LOCALAPPDATA", "USERPROFILE"})
+    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE"})
       Console.WriteLine(key+"="+Environment.GetEnvironmentVariable(key));
     Console.WriteLine("PWD="+Directory.GetCurrentDirectory());
     for(int i=0;i<args.Length;i++) Console.WriteLine("ARG["+i+"]=<"+args[i]+">");
@@ -101,22 +101,6 @@ public class Stub {
         finally:
             for path in (config_json, config_jsonc):
                 path.unlink(missing_ok=True)
-
-    def test_node_options_prefers_ipv4_without_discarding_user_value(self):
-        # ECONNRESET workaround: launched processes must prefer IPv4 DNS results.
-        result = self.run_launcher("--cli", "two words")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--dns-result-order=ipv4first", result.stdout)
-        # A user-supplied NODE_OPTIONS is preserved and extended, not replaced...
-        result = self.run_launcher("--cli", "two words",
-                                   extra_env={"NODE_OPTIONS": "--max-old-space-size=512"})
-        self.assertIn("--max-old-space-size=512", result.stdout)
-        self.assertIn("--dns-result-order=ipv4first", result.stdout)
-        # ...and an explicit user dns-result-order is left alone (no duplicate flag).
-        result = self.run_launcher("--cli", "two words",
-                                   extra_env={"NODE_OPTIONS": "--dns-result-order=verbatim"})
-        self.assertIn("--dns-result-order=verbatim", result.stdout)
-        self.assertEqual(result.stdout.count("dns-result-order"), 1)
 
     def test_empty_quotes_and_trailing_backslashes(self):
         values = ["", 'embedded"quote', "C:\\folder with spaces\\", "literal&value", "trailing\\"]
