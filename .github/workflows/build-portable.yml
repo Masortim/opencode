@@ -49,10 +49,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/ci-run.py python scripts/release-portable.py prepare
 
+  cli:
+    # Upstream cross-compiles every CLI target (including windows-x64) on
+    # Linux; building the patched binary the same way avoids exercising
+    # upstream's web-UI/native build on a Windows host, which nothing else
+    # does. The smoke check in build-cli.py is skipped for cross-builds.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Determine the pinned Bun version
+        id: bunver
+        shell: bash
+        run: echo "version=$(python -c "import json;print(json.load(open('packaging/upstream-lock.json'))['source']['bun_version'])")" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.bunver.outputs.version }}
+      - name: Ensure unzip (ripgrep archive extraction on Linux)
+        shell: bash
+        run: command -v unzip >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq unzip; }
+      - name: Build the patched CLI binary from pinned upstream source
+        run: python scripts/ci-run.py python packaging/build-cli.py --output dist/opencode-cli.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opencode-cli
+          path: |
+            dist/opencode-cli.exe
+            dist/opencode-cli.exe.build.json
+
   build:
-    needs: [test, prepare]
+    needs: [test, prepare, cli]
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -65,17 +96,13 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci --ignore-scripts --no-fund
-      - name: Determine the pinned Bun version
-        id: bunver
-        shell: bash
-        run: echo "version=$(python -c "import json;print(json.load(open('packaging/upstream-lock.json'))['source']['bun_version'])")" >> "$GITHUB_OUTPUT"
-      - uses: oven-sh/setup-bun@v2
+      - name: Download the patched CLI binary built on Linux
+        uses: actions/download-artifact@v4
         with:
-          bun-version: ${{ steps.bunver.outputs.version }}
-      - name: Build the patched CLI binary from pinned upstream source
-        run: python scripts/ci-run.py python packaging/build-cli.py --output dist/opencode-cli.exe
+          name: opencode-cli
+          path: dist-cli
       - name: Build only the Windows x64 desktop package
-        run: python scripts/ci-run.py python packaging/build-portable.py --cli-binary dist/opencode-cli.exe
+        run: python scripts/ci-run.py python packaging/build-portable.py --cli-binary dist-cli/opencode-cli.exe
       - name: Extract and verify the actual ZIP on Windows
         shell: pwsh
         run: |

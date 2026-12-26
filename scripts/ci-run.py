@@ -27,10 +27,17 @@ def main():
         tail.append(str(error))
         code = 1
     if code and os.environ.get("GITHUB_ACTIONS") == "true":
-        # Keep the single-line annotation small enough for GitHub to accept
-        # (a ~40k tail was silently dropped when a Windows build failed).
-        message = "".join(tail)[-12000:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(f"::error title=Command failed (exit {code})::{message}", flush=True)
+        # Emit the tail as one annotation per line (capped): a single huge
+        # ::error line was silently dropped by GitHub when a Windows build
+        # failed, leaving only "Process completed with exit code 1".
+        def esc(text: str) -> str:
+            return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")[:900]
+
+        lines = [line.rstrip("\n") for line in tail]
+        flagged = [line for line in lines if "ERROR" in line or "error:" in line.lower()]
+        print(f"::error title=Command failed (exit {code})::{esc(flagged[-1] if flagged else 'see following annotations')}", flush=True)
+        for line in lines[-24:]:
+            print(f"::error::{esc(line)}", flush=True)
     return code
 
 
