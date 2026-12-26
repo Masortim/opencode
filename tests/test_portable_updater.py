@@ -83,6 +83,9 @@ class PortableUpdaterTests(unittest.TestCase):
         self.assertIn("$env:HTTPS_PROXY = $Proxy", script)
         self.assertIn("$env:HTTP_PROXY = $Proxy", script)
         self.assertIn("$env:NO_PROXY = $NoProxyList", script)
+        self.assertIn("$env:ALL_PROXY = $Proxy", script)
+        self.assertIn("$env:all_proxy = $Proxy", script)
+        self.assertIn("$env:https_proxy = $Proxy", script)
         self.assertIn("'localhost', '127.0.0.1', '::1'", script)
         self.assertIn("not a supported proxy URL", script)
         # An empty PROXY must leave inherited proxy environment untouched.
@@ -95,6 +98,31 @@ class PortableUpdaterTests(unittest.TestCase):
         self.assertIn("DefaultWebProxy", script)
         self.assertIn("^https?://\\S+$", script)
         self.assertIn("Set-PortableUpdaterProxy -Root $Root", script)
+
+    def test_updater_proxy_route_has_redirect_api_direct_fallback_chain(self):
+        script = read("portable/update.ps1")
+        # Latest-release lookup: github.com redirect first (not subject to the
+        # per-IP GitHub API rate limit that shared proxy IPs exhaust -> 403),
+        # API only as fallback, then the same lookups directly without proxy.
+        self.assertIn("function Get-PortableLatestReleaseViaRedirect", script)
+        self.assertIn("https://github.com/$Repository/releases/latest", script)
+        self.assertIn("$Request.AllowAutoRedirect = $false", script)
+        self.assertIn("/releases/tag/([^/?#]+)", script)
+        self.assertIn("releases/download/$Tag", script)
+        self.assertIn("function Get-PortableLatestReleaseViaApi", script)
+        self.assertIn("function Disable-PortableUpdaterProxy", script)
+        self.assertIn("retrying without the proxy", script)
+        self.assertIn("Invoke-PortableDownload -Url $Latest.ZipUrl", script)
+        self.assertIn("function Invoke-PortableDownload", script)
+        # Permanent HTTP errors (403/404/407) fail fast with the response body
+        # instead of being retried four times; proxy credentials and the
+        # NO_PROXY bypass list are honoured, endpoint logged credential-free.
+        self.assertIn("not retrying a permanent HTTP error", script)
+        self.assertIn("Get-PortableHttpErrorDetail", script)
+        self.assertIn("NetworkCredential", script)
+        self.assertIn("BypassList", script)
+        self.assertIn("Using proxy ", script)
+        self.assertIn("$ProxyAddress.Scheme", script)
 
     def test_launcher_does_not_inject_node_options(self):
         # Regression guard: packaged Electron ignores most NODE_OPTIONs and logs

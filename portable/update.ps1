@@ -50,17 +50,54 @@ function Set-PortableUpdaterProxy {
     # The updater speaks .NET Framework HTTP, which honours only http/https
     # proxies (socks* stays app-only via run.ps1). portable.ini PROXY wins;
     # otherwise an inherited HTTPS_PROXY is used. Anything else keeps the
-    # system proxy settings exactly as before.
+    # system proxy settings exactly as before. Credentials embedded in the
+    # proxy URL (user:pass@host) are honoured, the NO_PROXY list from
+    # portable.ini becomes the .NET bypass list, and the log line names the
+    # endpoint without ever printing credentials.
+    $script:PortableUpdaterProxy = $null
+    $script:PortableUpdaterProxyDirect = $false
     $Candidate = Get-PortableIniValue -Root $Root -Name 'PROXY'
     if (-not $Candidate) { $Candidate = $env:HTTPS_PROXY }
-    if ($Candidate -match '^https?://\S+$') {
-        try {
-            [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy($Candidate)
-            Write-PortableUpdateInfo 'Using the configured http(s) proxy for update downloads'
-        } catch {
-            Write-PortableUpdateWarning "The configured proxy could not be applied to the updater ($($_.Exception.Message)); continuing with the system proxy settings"
+    if (-not $Candidate) { return }
+    if ($Candidate.Length -ge 2 -and $Candidate.StartsWith('"') -and $Candidate.EndsWith('"')) { $Candidate = $Candidate.Substring(1, $Candidate.Length - 2) }
+    if ($Candidate -notmatch '^https?://\S+$') { return }
+    try {
+        $Uri = [Uri]$Candidate
+        $ProxyUser = ''
+        $ProxyPassword = ''
+        if ($Uri.UserInfo) {
+            $Separator = $Uri.UserInfo.IndexOf(':')
+            if ($Separator -ge 0) {
+                $ProxyUser = [Uri]::UnescapeDataString($Uri.UserInfo.Substring(0, $Separator))
+                $ProxyPassword = [Uri]::UnescapeDataString($Uri.UserInfo.Substring($Separator + 1))
+            } else {
+                $ProxyUser = [Uri]::UnescapeDataString($Uri.UserInfo)
+            }
         }
+        $ProxyAddress = [UriBuilder]::new($Uri.Scheme, $Uri.Host, $Uri.Port).Uri
+        $Proxy = [System.Net.WebProxy]::new($ProxyAddress)
+        $Proxy.BypassProxyOnLocal = $true
+        if ($ProxyUser) { $Proxy.Credentials = [System.Net.NetworkCredential]::new($ProxyUser, $ProxyPassword) }
+        $BypassHosts = @('localhost', '127.0.0.1', '::1')
+        $NoProxyText = Get-PortableIniValue -Root $Root -Name 'NO_PROXY'
+        if ($NoProxyText) { $BypassHosts += @($NoProxyText -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+        $Proxy.BypassList = @($BypassHosts | Select-Object -Unique | ForEach-Object { [regex]::Escape($_) })
+        [System.Net.WebRequest]::DefaultWebProxy = $Proxy
+        $script:PortableUpdaterProxy = $Proxy
+        Write-PortableUpdateInfo "Using proxy $($ProxyAddress.Scheme)://$($Uri.Host):$($Uri.Port) for update downloads"
+    } catch {
+        Write-PortableUpdateWarning "The configured proxy could not be applied to the updater ($($_.Exception.Message)); continuing with the system proxy settings"
     }
+}
+
+function Disable-PortableUpdaterProxy {
+    # Fallback of last resort: an empty WebProxy (no address) makes .NET
+    # connect directly. Used only after the configured proxy route failed,
+    # and kept for the rest of this updater session.
+    if ($null -eq $script:PortableUpdaterProxy -or $script:PortableUpdaterProxyDirect) { return }
+    [System.Net.WebRequest]::DefaultWebProxy = [System.Net.WebProxy]::new()
+    $script:PortableUpdaterProxyDirect = $true
+    Write-PortableUpdateWarning 'The configured proxy failed for update traffic; continuing directly without it for this session. If updates then succeed, the proxy itself is blocking or rate-limiting GitHub - fix or replace PROXY in portable.ini.'
 }
 
 function ConvertTo-PortableVersion {
@@ -116,15 +153,78 @@ function Test-PortableUpdateDue {
     }
 }
 
-function Get-PortableLatestRelease {
-    param([string]$Repository)
-    $Url = "https://api.github.com/repos/$Repository/releases/latest"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $Release = Invoke-PortableWithRetry -Description "Checking the latest portable release" -Operation {
-        Invoke-RestMethod -Uri $Url -Headers @{ Accept = 'application/vnd.github+json' } -UserAgent 'OpenCodePortable-Updater/1' -TimeoutSec 20 -UseBasicParsing
+function ConvertTo-PortableReleaseInfo {
+    param([string]$Repository, [string]$Tag, [string]$ZipUrl, [long]$ZipSize, [string]$ZipDigest, [string]$ShaUrl)
+    $Parsed = ConvertTo-PortableVersion $Tag
+    if ($null -eq $Parsed) { throw "Latest release tag '$Tag' does not contain a portable version" }
+    # Release tags are portable-vX.Y.Z-r<run>-a<attempt>; the run/attempt numbers let
+    # a same-upstream-version rebuild (e.g. a launcher-only fix) update older copies.
+    $BuildRun = 0
+    $BuildAttempt = 0
+    if ($Tag -match '-r(\d+)-a(\d+)$') {
+        $BuildRun = [int]$Matches[1]
+        $BuildAttempt = [int]$Matches[2]
     }
-    $Parsed = ConvertTo-PortableVersion ([string]$Release.tag_name)
-    if ($null -eq $Parsed) { throw "Latest release tag '$($Release.tag_name)' does not contain a portable version" }
+    return [pscustomobject]@{
+        Version = $Parsed.Version
+        VersionText = $Parsed.Text
+        BuildRun = $BuildRun
+        BuildAttempt = $BuildAttempt
+        Tag = $Tag
+        ZipUrl = $ZipUrl
+        ZipSize = $ZipSize
+        ZipDigest = $ZipDigest
+        ShaUrl = $ShaUrl
+    }
+}
+
+function Get-PortableLatestReleaseViaRedirect {
+    param([string]$Repository)
+    # Primary lookup: github.com answers /releases/latest with a redirect to
+    # the releases/tag/<tag> page. Unlike api.github.com this web endpoint is
+    # not subject to the per-IP API rate limit (60 requests/hour
+    # unauthenticated) that shared proxy exit IPs exhaust around the clock -
+    # the failure mode behind "403 Forbidden" when a public proxy is set.
+    # The release asset URLs are deterministic, so no API payload is needed.
+    $Url = "https://github.com/$Repository/releases/latest"
+    $Request = [System.Net.HttpWebRequest]::Create($Url)
+    $Request.Method = 'GET'
+    $Request.AllowAutoRedirect = $false
+    $Request.UserAgent = 'OpenCodePortable-Updater/1'
+    $Request.Timeout = 30000
+    $Request.ReadWriteTimeout = 30000
+    $Response = $null
+    try {
+        $Response = $Request.GetResponse()
+        $StatusCode = [int]$Response.StatusCode
+        $Location = $Response.Headers.Get('Location')
+    } catch {
+        throw "Latest-release redirect lookup failed: $(Get-PortableHttpErrorDetail $_)"
+    } finally {
+        if ($null -ne $Response) { $Response.Dispose() }
+    }
+    if ($StatusCode -lt 300 -or $StatusCode -gt 399 -or -not $Location) {
+        throw "Latest-release redirect lookup returned HTTP $StatusCode without a Location header"
+    }
+    if ($Location -notmatch '/releases/tag/([^/?#]+)') {
+        throw "Latest-release redirect Location '$Location' does not name a release tag"
+    }
+    $Tag = [Uri]::UnescapeDataString($Matches[1])
+    $Base = "https://github.com/$Repository/releases/download/$Tag"
+    return ConvertTo-PortableReleaseInfo -Repository $Repository -Tag $Tag -ZipUrl "$Base/opencode-portable-windows-x64.zip" -ZipSize 0 -ZipDigest '' -ShaUrl "$Base/opencode-portable-windows-x64.zip.sha256"
+}
+
+function Get-PortableLatestReleaseViaApi {
+    param([string]$Repository)
+    # Fallback lookup through the GitHub API (it also supplies the asset size
+    # and digest, but its per-IP rate limit makes it unusable behind shared
+    # proxies - hence it is only the fallback now).
+    $Url = "https://api.github.com/repos/$Repository/releases/latest"
+    try {
+        $Release = Invoke-RestMethod -Uri $Url -Headers @{ Accept = 'application/vnd.github+json' } -UserAgent 'OpenCodePortable-Updater/1' -TimeoutSec 30 -UseBasicParsing
+    } catch {
+        throw "GitHub API latest-release lookup failed: $(Get-PortableHttpErrorDetail $_)"
+    }
     $ZipAsset = $null
     $ShaAsset = $null
     foreach ($Asset in @($Release.assets)) {
@@ -138,25 +238,45 @@ function Get-PortableLatestRelease {
     if (-not [string]::IsNullOrWhiteSpace([string]$ZipAsset.digest)) {
         $Digest = ([string]$ZipAsset.digest).Replace('sha256:', '').ToLowerInvariant()
     }
-    # Release tags are portable-vX.Y.Z-r<run>-a<attempt>; the run/attempt numbers let
-    # a same-upstream-version rebuild (e.g. a launcher-only fix) update older copies.
-    $BuildRun = 0
-    $BuildAttempt = 0
-    if ([string]$Release.tag_name -match '-r(\d+)-a(\d+)$') {
-        $BuildRun = [int]$Matches[1]
-        $BuildAttempt = [int]$Matches[2]
+    return ConvertTo-PortableReleaseInfo -Repository $Repository -Tag ([string]$Release.tag_name) -ZipUrl ([string]$ZipAsset.browser_download_url) -ZipSize ([long]$ZipAsset.size) -ZipDigest $Digest -ShaUrl ([string]$ShaAsset.browser_download_url)
+}
+
+function Get-PortableLatestRelease {
+    param([string]$Repository)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    # Reliability chain: redirect lookup, then API lookup - both over whatever
+    # route is currently configured - and, when a proxy from portable.ini is
+    # configured and both failed, the same lookups again directly. A proxy
+    # that blocks or rate-limits GitHub must not brick self-update while a
+    # direct connection works (the app itself keeps using the proxy env).
+    $Attempts = @(
+        @{ Route = 'configured'; Method = 'redirect' },
+        @{ Route = 'configured'; Method = 'api' }
+    )
+    if ($null -ne $script:PortableUpdaterProxy) {
+        $Attempts += @(
+            @{ Route = 'direct'; Method = 'redirect' },
+            @{ Route = 'direct'; Method = 'api' }
+        )
     }
-    return [pscustomobject]@{
-        Version = $Parsed.Version
-        VersionText = $Parsed.Text
-        BuildRun = $BuildRun
-        BuildAttempt = $BuildAttempt
-        Tag = [string]$Release.tag_name
-        ZipUrl = [string]$ZipAsset.browser_download_url
-        ZipSize = [long]$ZipAsset.size
-        ZipDigest = $Digest
-        ShaUrl = [string]$ShaAsset.browser_download_url
+    $Errors = @()
+    foreach ($Attempt in $Attempts) {
+        if ($Attempt.Route -eq 'direct') { Disable-PortableUpdaterProxy }
+        try {
+            if ($Attempt.Method -eq 'redirect') {
+                return Get-PortableLatestReleaseViaRedirect -Repository $Repository
+            }
+            return Get-PortableLatestReleaseViaApi -Repository $Repository
+        } catch {
+            $Via = 'configured route'
+            if ($Attempt.Route -eq 'direct') { $Via = 'direct' }
+            $Message = [string]$_.Exception.Message
+            if ($Message.Length -gt 220) { $Message = $Message.Substring(0, 220) }
+            $Errors += "$($Attempt.Method) via $Via : $Message"
+            Write-PortableUpdateWarning "Checking the latest portable release ($($Attempt.Method), via $Via) failed: $Message"
+        }
     }
+    throw "Could not determine the latest portable release from $Repository - $($Errors -join '; ')"
 }
 
 function Test-PortableAppRunning {
@@ -183,6 +303,50 @@ function Remove-PortablePath {
 # release downloads - a few times with backoff before giving up. Integrity is
 # unaffected: callers still verify size/checksums after a successful download,
 # and a download is only moved into place from its .part file on success.
+function Get-PortableHttpStatusCode {
+    param($ErrorRecord)
+    try {
+        $Response = $ErrorRecord.Exception.Response
+        if ($null -ne $Response) { return [int]$Response.StatusCode }
+    } catch { }
+    return 0
+}
+
+function Get-PortableHttpErrorDetail {
+    param($ErrorRecord)
+    # One-line, length-capped description of an HTTP failure including the
+    # response body when available: GitHub explains rate limits in the body
+    # and proxies explain their rejections there too, both hidden by the
+    # bare "(403) Forbidden" exception message.
+    $StatusCode = Get-PortableHttpStatusCode $ErrorRecord
+    $Body = ''
+    try {
+        if ($ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) {
+            $Body = [string]$ErrorRecord.ErrorDetails.Message
+        }
+    } catch { }
+    if (-not $Body) {
+        try {
+            $Response = $ErrorRecord.Exception.Response
+            if ($null -ne $Response) {
+                $Stream = $Response.GetResponseStream()
+                if ($null -ne $Stream) {
+                    $Reader = [IO.StreamReader]::new($Stream)
+                    $Body = $Reader.ReadToEnd()
+                }
+            }
+        } catch { }
+    }
+    $Body = ([string]$Body -replace '\s+', ' ').Trim()
+    if ($Body.Length -gt 180) { $Body = $Body.Substring(0, 180) }
+    if ($StatusCode -gt 0) {
+        if ($Body) { return "HTTP $StatusCode $Body" }
+        return "HTTP $StatusCode $($ErrorRecord.Exception.Message)"
+    }
+    if ($Body) { return $Body }
+    return $ErrorRecord.Exception.Message
+}
+
 function Invoke-PortableWithRetry {
     param([scriptblock]$Operation, [string]$Description, [int]$MaxAttempts = 4)
     $Delays = @(2, 5, 10)
@@ -193,10 +357,38 @@ function Invoke-PortableWithRetry {
             $Result = & $Operation
             return $Result
         } catch {
-            if ($Attempt -ge $MaxAttempts) { throw }
+            $StatusCode = Get-PortableHttpStatusCode $_
+            if ($StatusCode -ge 400 -and $StatusCode -lt 500 -and $StatusCode -ne 408 -and $StatusCode -ne 429) {
+                # Permanent client error (403 rate limit, 404, 407 proxy auth):
+                # retrying seconds later cannot heal it - fail fast with the
+                # server's own explanation instead of burning four attempts.
+                throw "$Description failed with $(Get-PortableHttpErrorDetail $_) (not retrying a permanent HTTP error)"
+            }
+            $Detail = Get-PortableHttpErrorDetail $_
+            if ($Attempt -ge $MaxAttempts) { throw "$Description failed: $Detail" }
             $Delay = $Delays[[Math]::Min($Attempt - 1, $Delays.Count - 1)]
-            Write-PortableUpdateWarning "$Description failed (attempt $Attempt/$MaxAttempts): $($_.Exception.Message). Retrying in ${Delay}s..."
+            Write-PortableUpdateWarning "$Description failed (attempt $Attempt/$MaxAttempts): $Detail. Retrying in ${Delay}s..."
             Start-Sleep -Seconds $Delay
+        }
+    }
+}
+
+function Invoke-PortableDownload {
+    param([string]$Url, [string]$OutFile, [string]$Description, [int]$TimeoutSec)
+    $Operation = {
+        if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force }
+        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec
+    }
+    try {
+        Invoke-PortableWithRetry -Description $Description -Operation $Operation
+    } catch {
+        $Detail = Get-PortableHttpErrorDetail $_
+        if ($null -ne $script:PortableUpdaterProxy -and -not $script:PortableUpdaterProxyDirect) {
+            Write-PortableUpdateWarning "$Description failed via the configured proxy ($Detail); retrying without the proxy..."
+            Disable-PortableUpdaterProxy
+            Invoke-PortableWithRetry -Description $Description -Operation $Operation
+        } else {
+            throw "$Description failed: $Detail"
         }
     }
 }
@@ -313,14 +505,10 @@ function Invoke-PortableAutoUpdate {
         try {
             $ProgressPreference = 'SilentlyContinue'
             $ZipPart = "$ZipPath.part"
-            Invoke-PortableWithRetry -Description "Downloading opencode-portable-windows-x64.zip" -Operation {
-                Invoke-WebRequest -Uri $Latest.ZipUrl -OutFile $ZipPart -UseBasicParsing -TimeoutSec 1800
-            }
+            Invoke-PortableDownload -Url $Latest.ZipUrl -OutFile $ZipPart -Description "Downloading opencode-portable-windows-x64.zip" -TimeoutSec 1800
             Move-Item -LiteralPath $ZipPart -Destination $ZipPath -Force
             $ShaPart = "$ShaPath.part"
-            Invoke-PortableWithRetry -Description "Downloading opencode-portable-windows-x64.zip.sha256" -Operation {
-                Invoke-WebRequest -Uri $Latest.ShaUrl -OutFile $ShaPart -UseBasicParsing -TimeoutSec 60
-            }
+            Invoke-PortableDownload -Url $Latest.ShaUrl -OutFile $ShaPart -Description "Downloading opencode-portable-windows-x64.zip.sha256" -TimeoutSec 60
             Move-Item -LiteralPath $ShaPart -Destination $ShaPath -Force
         } finally {
             $ProgressPreference = $PreviousProgressPreference

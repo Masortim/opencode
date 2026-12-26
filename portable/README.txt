@@ -40,10 +40,17 @@ Proxy for provider connections:
   Set PROXY in portable.ini (for example PROXY=http://127.0.0.1:7890) and
   every provider connection made by the app - CLI and desktop alike - goes
   through that proxy (http://, https://, socks4:// and socks5:// are
-  accepted). NO_PROXY lists hosts that bypass it; localhost, 127.0.0.1 and
-  ::1 are always bypassed. The self-updater uses the same proxy for its
-  downloads when it is http/https. Empty PROXY (the default) changes
-  nothing: system/shell proxy settings keep working as before. Credentials
+  accepted, credentials in the URL are honoured). NO_PROXY lists hosts
+  that bypass it; localhost, 127.0.0.1 and ::1 are always bypassed. The
+  self-updater applies the same proxy to its own requests when it is
+  http/https, but never depends on it alone: it checks for new releases
+  primarily via the github.com/releases/latest redirect (not subject to
+  the GitHub API per-IP rate limit that shared proxy IPs exhaust, which
+  used to surface as "403 Forbidden"), falls back to the API, and finally
+  retries directly without the proxy if the proxy route fails. Permanent
+  HTTP errors are reported with the server response body instead of being
+  retried blindly. Empty PROXY (the default) changes nothing:
+  system/shell proxy settings keep working as before. Credentials
   embedded in the proxy URL are stored in plaintext in portable.ini -
   prefer credential-free local proxies.
 

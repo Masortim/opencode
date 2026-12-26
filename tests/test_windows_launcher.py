@@ -30,7 +30,7 @@ using System.Text;
 public class Stub {
   public static int Main(string[] args) {
     Console.OutputEncoding = new UTF8Encoding(false);
-    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"})
+    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY"})
       Console.WriteLine(key+"="+Environment.GetEnvironmentVariable(key));
     Console.WriteLine("PWD="+Directory.GetCurrentDirectory());
     for(int i=0;i<args.Length;i++) Console.WriteLine("ARG["+i+"]=<"+args[i]+">");
@@ -152,6 +152,7 @@ public class Stub {
             self.assertIn("HTTPS_PROXY=http://127.0.0.1:7890", result.stdout)
             self.assertIn("HTTP_PROXY=http://127.0.0.1:7890", result.stdout)
             self.assertIn("NO_PROXY=example.internal,localhost,127.0.0.1,::1", result.stdout)
+            self.assertIn("ALL_PROXY=http://127.0.0.1:7890", result.stdout)
         finally:
             ini_path.write_text(original, encoding="utf-8")
 
