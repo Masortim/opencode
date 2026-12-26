@@ -162,7 +162,8 @@ public class Stub {
             ini_path.write_text(original + "\nPROXY=not-a-url\n", encoding="utf-8")
             result = self.run_launcher("--cli", "probe", extra_env={"HTTPS_PROXY": "http://shell-proxy:1234"})
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("not a supported proxy URL", result.stderr)
+            # Write-Warning renders on the host UI (stdout under -File), not stderr.
+            self.assertIn("not a supported proxy URL", result.stdout + result.stderr)
             self.assertIn("HTTPS_PROXY=http://shell-proxy:1234", result.stdout)
         finally:
             ini_path.write_text(original, encoding="utf-8")
