@@ -37,10 +37,10 @@ Automatic updates:
   that every release updates itself.
 
 Network failures (ECONNRESET: socket connection closed unexpectedly):
-  the launcher starts the app preferring IPv4 DNS results
-  (NODE_OPTIONS=--dns-result-order=ipv4first, appended to any existing
-  NODE_OPTIONS), which avoids IPv6-first connection resets on broken-IPv6
-  networks, and the updater retries its release check and downloads up to
+  the launcher deliberately does not inject NODE_OPTIONS - packaged
+  Electron ignores most Node options and logs "Most NODE_OPTIONs are not
+  supported in packaged apps" on every start, and the bundled CLI does
+  not honour them either. The updater retries its release check and downloads up to
   4 times with 2/5/10s backoff (a download lands only from a complete
   .part file, checksum verification stays fail-closed). A reset in the
   middle of a model response stream is upstream behaviour and may still

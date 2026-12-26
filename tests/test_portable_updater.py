@@ -70,11 +70,15 @@ class PortableUpdaterTests(unittest.TestCase):
         self.assertIn('"$ShaPath.part"', script)
         self.assertIn("Move-Item -LiteralPath $ZipPart -Destination $ZipPath -Force", script)
 
-    def test_launcher_prefers_ipv4_dns_to_avoid_econnreset(self):
+    def test_launcher_does_not_inject_node_options(self):
+        # Regression guard: packaged Electron ignores most NODE_OPTIONs and logs
+        # "Most NODE_OPTIONs are not supported in packaged apps" on every start
+        # (electron/shell/common/node_bindings.cc), so the launcher must never
+        # set NODE_OPTIONS itself; a user-supplied value stays untouched.
         script = read("portable/run.ps1")
-        self.assertIn("dns-result-order=ipv4first", script)
-        self.assertIn("dns-result-order", script)
-        self.assertIn("NODE_OPTIONS", script)
+        self.assertNotIn("$env:NODE_OPTIONS =", script)
+        self.assertNotIn("dns-result-order=ipv4first", script)
+        self.assertIn("Most NODE_OPTIONs", script)
 
     def test_launcher_creates_default_opencode_config_without_overwriting(self):
         script = read("portable/run.ps1")

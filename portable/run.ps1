@@ -60,18 +60,14 @@ try {
     # The app's own (upstream) auto-updater stays off; update.ps1 updates the whole
     # portable package from this repository's releases instead.
     $env:OPENCODE_DISABLE_AUTOUPDATE = '1'
-    # Workaround for transient ECONNRESET failures ("The socket connection was
-    # closed unexpectedly") seen on networks with broken IPv6: Node/undici fetch
-    # prefers IPv6 results (happy eyeballs) and a reset on that family aborts the
-    # request instead of falling back promptly. Prefer IPv4 DNS results for the
-    # app processes; an existing user NODE_OPTIONS value is preserved/extended.
-    if ($env:NODE_OPTIONS -notmatch 'dns-result-order') {
-        if ([string]::IsNullOrWhiteSpace($env:NODE_OPTIONS)) {
-            $env:NODE_OPTIONS = '--dns-result-order=ipv4first'
-        } else {
-            $env:NODE_OPTIONS = "$env:NODE_OPTIONS --dns-result-order=ipv4first"
-        }
-    }
+    # Deliberately do NOT inject NODE_OPTIONS here (e.g. --dns-result-order):
+    # packaged Electron ignores most Node options and logs "Most NODE_OPTIONs
+    # are not supported in packaged apps" (electron/shell/common/
+    # node_bindings.cc) on every start, and the bundled Bun CLI does not honour
+    # them either - such a workaround would be pure startup noise, confirmed in
+    # practice. A user-supplied NODE_OPTIONS from the outer environment is left
+    # untouched. The portable layer's ECONNRESET mitigation for its own network
+    # operations lives in update.ps1 retries; see README "Сетевые сбои (ECONNRESET)".
     Remove-Item Env:OPENCODE_TEST_ONBOARDING, Env:OPENCODE_DESKTOP_USER_DATA -ErrorAction SilentlyContinue
 
     function Read-AppPath([string]$Name) {
