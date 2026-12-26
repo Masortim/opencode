@@ -27,7 +27,9 @@ def main():
         tail.append(str(error))
         code = 1
     if code and os.environ.get("GITHUB_ACTIONS") == "true":
-        message = "".join(tail)[-40000:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        # Keep the single-line annotation small enough for GitHub to accept
+        # (a ~40k tail was silently dropped when a Windows build failed).
+        message = "".join(tail)[-12000:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         print(f"::error title=Command failed (exit {code})::{message}", flush=True)
     return code
 
