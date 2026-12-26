@@ -1,0 +1,127 @@
+import importlib.util
+import io
+from pathlib import Path
+import shutil
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("cli_builder", ROOT / "packaging/build-cli.py")
+cli_builder = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli_builder)
+
+FIXTURES = ROOT / "tests" / "fixtures"
+FALLBACK = (ROOT / "packaging" / "patches" / "tls-fallback.ts").read_text(encoding="utf-8")
+
+
+def make_tree(base: Path) -> Path:
+    util = base / "packages/util/src/effect"
+    core = base / "packages/core/src/effect/client-tls"
+    util.mkdir(parents=True)
+    core.mkdir(parents=True)
+    shutil.copy2(FIXTURES / "app-node-platform-2.4.5.ts", util / "app-node-platform.ts")
+    shutil.copy2(FIXTURES / "client-tls.bun-2.4.5.ts", core / "client-tls.bun.ts")
+    return base
+
+
+class ApplyTlsPatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = make_tree(Path(self.temp.name))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_applies_fallback_to_pinned_tree(self):
+        self.assertEqual(cli_builder.apply_tls_patch(self.root, FALLBACK), "applied")
+        util = (self.root / "packages/util/src/effect/app-node-platform.ts").read_text()
+        core = (self.root / "packages/core/src/effect/client-tls/client-tls.bun.ts").read_text()
+        self.assertIn('import { tlsFallbackFetch } from "../tls-fallback.js"', util)
+        self.assertIn("@opencode/util/tls-fallback", core)
+        self.assertTrue((self.root / "packages/util/src/tls-fallback.ts").is_file())
+
+    def test_second_run_detects_upstream_native(self):
+        cli_builder.apply_tls_patch(self.root, FALLBACK)
+        self.assertEqual(cli_builder.apply_tls_patch(self.root, FALLBACK), "upstream-native")
+
+    def test_tampered_anchor_fails_closed(self):
+        util = self.root / "packages/util/src/effect/app-node-platform.ts"
+        util.write_text(util.read_text().replace(
+            "return fetch ? (fetch as typeof globalThis.fetch) : yield* FetchHttpClient.Fetch",
+            "return fallbackChanged"))
+        with self.assertRaisesRegex(ValueError, "matched 0"):
+            cli_builder.apply_tls_patch(self.root, FALLBACK)
+
+    def test_partial_patch_fails_closed(self):
+        (self.root / "packages/util/src/tls-fallback.ts").write_text(FALLBACK)
+        with self.assertRaisesRegex(ValueError, "partially TLS-patched"):
+            cli_builder.apply_tls_patch(self.root, FALLBACK)
+
+    def test_incomplete_fallback_file_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            cli_builder.apply_tls_patch(self.root, "export {}")
+
+
+class ExtractTarballTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def build_tarball(self, members) -> Path:
+        archive = Path(self.temp.name) / "src.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, data, linkname in members:
+                info = tarfile.TarInfo(name)
+                if linkname is not None:
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = linkname
+                    tar.addfile(info)
+                else:
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+        return archive
+
+    def test_extracts_files_and_materializes_internal_symlink_as_copy(self):
+        archive = self.build_tarball([
+            ("root/file.txt", b"hello", None),
+            ("root/sub/link.txt", None, "../file.txt"),
+        ])
+        tree = cli_builder.extract_tarball(archive, Path(self.temp.name) / "out")
+        self.assertEqual((tree / "file.txt").read_bytes(), b"hello")
+        self.assertEqual((tree / "sub/link.txt").read_bytes(), b"hello")
+        self.assertFalse((tree / "sub/link.txt").is_symlink())
+
+    def test_rejects_symlink_escaping_tree(self):
+        archive = self.build_tarball([
+            ("root/file.txt", b"hello", None),
+            ("root/link.txt", None, "../../outside.txt"),
+        ])
+        with self.assertRaisesRegex(ValueError, "escapes the source tree"):
+            cli_builder.extract_tarball(archive, Path(self.temp.name) / "out")
+
+    def test_rejects_unsafe_paths(self):
+        archive = self.build_tarball([("../evil.txt", b"x", None)])
+        with self.assertRaisesRegex(ValueError, "Unsafe tarball member path"):
+            cli_builder.extract_tarball(archive, Path(self.temp.name) / "out")
+
+
+class SourcePinTests(unittest.TestCase):
+    def test_load_source_pin_validates_lock_block(self):
+        source = {"commit": "c" * 40, "tarball_sha256": "d" * 64,
+                  "tarball_url": "https://codeload.github.com/anomalyco/opencode/tar.gz/" + "c" * 40,
+                  "bun_version": "1.4.4"}
+        pin = cli_builder.load_source_pin({"source": source}, "anomalyco/opencode")
+        self.assertEqual(pin["bun_version"], "1.4.4")
+        with self.assertRaisesRegex(ValueError, "no 'source' pin"):
+            cli_builder.load_source_pin({}, "anomalyco/opencode")
+        with self.assertRaisesRegex(ValueError, "Unexpected source tarball URL"):
+            cli_builder.load_source_pin(
+                {"source": {**source, "tarball_url": "https://example.invalid/x"}},
+                "anomalyco/opencode")
+
+
+if __name__ == "__main__":
+    unittest.main()

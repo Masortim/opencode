@@ -52,7 +52,7 @@ jobs:
   build:
     needs: [test, prepare]
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -65,8 +65,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: npm ci --ignore-scripts --no-fund
+      - name: Determine the pinned Bun version
+        id: bunver
+        shell: bash
+        run: echo "version=$(python -c "import json;print(json.load(open('packaging/upstream-lock.json'))['source']['bun_version'])")" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.bunver.outputs.version }}
+      - name: Build the patched CLI binary from pinned upstream source
+        run: python scripts/ci-run.py python packaging/build-cli.py --output dist/opencode-cli.exe
       - name: Build only the Windows x64 desktop package
-        run: python scripts/ci-run.py python packaging/build-portable.py
+        run: python scripts/ci-run.py python packaging/build-portable.py --cli-binary dist/opencode-cli.exe
       - name: Extract and verify the actual ZIP on Windows
         shell: pwsh
         run: |

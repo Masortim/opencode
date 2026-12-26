@@ -1,7 +1,9 @@
+import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,10 +25,18 @@ def payload(tag="v2.6.7", sha=SHA_B, asset=upstream.ASSET, repo=upstream.UPSTREA
     return data
 
 
-def lock(version="v2.4.5", sha=SHA_A):
-    return {"repository": upstream.UPSTREAM_REPO, "version": version,
+SOURCE = {"commit": "c" * 40, "tarball_sha256": "d" * 64,
+          "tarball_url": "https://codeload.github.com/anomalyco/opencode/tar.gz/" + "c" * 40,
+          "bun_version": "1.4.4"}
+
+
+def lock(version="v2.4.5", sha=SHA_A, source=None):
+    data = {"repository": upstream.UPSTREAM_REPO, "version": version,
             "assets": {upstream.ASSET: {"url": f"https://github.com/{upstream.UPSTREAM_REPO}/releases/download/{version}/{upstream.ASSET}",
                                         "sha256": sha}}}
+    if source is not None:
+        data["source"] = source
+    return data
 
 
 class CheckUpstreamTests(unittest.TestCase):
@@ -122,6 +132,92 @@ class CheckUpstreamTests(unittest.TestCase):
             self.assertIsNone(seen["auth"])
             upstream.fetch_latest(upstream.UPSTREAM_REPO, "secret")
             self.assertEqual(seen["auth"], "Bearer secret")
+
+
+    def test_validate_source_pin_rejects_drift(self):
+        self.assertEqual(upstream.validate_source_pin(SOURCE, upstream.UPSTREAM_REPO), SOURCE)
+        for bad in ({**SOURCE, "commit": "xyz"}, {**SOURCE, "tarball_sha256": "zz"},
+                    {**SOURCE, "tarball_url": "https://example.invalid/x.tar.gz"},
+                    {**SOURCE, "bun_version": "latest"}, {}, None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                upstream.validate_source_pin(bad, upstream.UPSTREAM_REPO)
+
+    def test_load_current_validates_source_pin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "packaging").mkdir()
+            (root / "VERSION").write_text("v2.4.5\n")
+            (root / upstream.LOCK_PATH).write_text(json.dumps(lock(source={**SOURCE, "commit": "bad"})))
+            with self.assertRaisesRegex(ValueError, "source pin"):
+                upstream.load_current(root)
+
+    def test_apply_plan_writes_source_pin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "packaging").mkdir()
+            (root / "VERSION").write_text("v2.4.5\n")
+            (root / upstream.LOCK_PATH).write_text(json.dumps(lock()))
+            plan = upstream.plan_update(payload(), "v2.4.5", lock())
+            upstream.apply_plan(root, lock(), plan, SOURCE)
+            updated = json.loads((root / upstream.LOCK_PATH).read_text())
+            self.assertEqual(updated["source"], SOURCE)
+
+    def test_fetch_source_info_pins_commit_tarball_and_bun(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            pkg_bytes = json.dumps({"packageManager": "bun@1.4.4"}).encode()
+            info = tarfile.TarInfo("opencode-deadbeef/package.json")
+            info.size = len(pkg_bytes)
+            tar.addfile(info, io.BytesIO(pkg_bytes))
+        tarball = buffer.getvalue()
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def fake_urlopen(request, timeout=None):
+            url = request.full_url
+            if "/git/refs/tags/" in url:
+                return Response(json.dumps({"object": {"sha": "c" * 40, "type": "commit"}}).encode())
+            if url.startswith("https://codeload.github.com/"):
+                return Response(tarball)
+            raise AssertionError(f"unexpected url {url}")
+
+        with patch.object(upstream, "urlopen", side_effect=fake_urlopen):
+            source = upstream.fetch_source_info(upstream.UPSTREAM_REPO, "v9.9.9", None)
+        self.assertEqual(source["commit"], "c" * 40)
+        self.assertEqual(source["bun_version"], "1.4.4")
+        self.assertEqual(source["tarball_sha256"], hashlib.sha256(tarball).hexdigest())
+        self.assertEqual(source["tarball_url"],
+                         f"https://codeload.github.com/{upstream.UPSTREAM_REPO}/tar.gz/{'c' * 40}")
+
+    def test_main_same_version_source_drift_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "packaging").mkdir()
+            (root / "VERSION").write_text("v2.4.5\n")
+            (root / upstream.LOCK_PATH).write_text(json.dumps(lock(source=SOURCE)))
+            with patch.object(upstream, "fetch_latest", return_value=payload(tag="v2.4.5", sha=SHA_A)), \
+                    patch.object(upstream, "resolve_tag_commit", return_value="e" * 40):
+                self.assertEqual(upstream.main(["--root", str(root)]), 1)
+
+    def test_main_refresh_source_rewrites_only_source_pin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "packaging").mkdir()
+            (root / "VERSION").write_text("v2.4.5\n")
+            (root / upstream.LOCK_PATH).write_text(json.dumps(lock()))
+            refreshed = {**SOURCE, "bun_version": "1.4.5"}
+            with patch.object(upstream, "fetch_latest", return_value=payload(tag="v2.4.5", sha=SHA_A)), \
+                    patch.object(upstream, "fetch_source_info", return_value=refreshed) as fetch:
+                self.assertEqual(upstream.main(["--root", str(root), "--refresh-source"]), 0)
+            self.assertEqual(fetch.call_args.args[:2], (upstream.UPSTREAM_REPO, "v2.4.5"))
+            updated = json.loads((root / upstream.LOCK_PATH).read_text())
+            self.assertEqual(updated["source"], refreshed)
+            self.assertEqual(updated["version"], "v2.4.5")
 
 
 if __name__ == "__main__":

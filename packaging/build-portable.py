@@ -150,7 +150,34 @@ def patch_desktop(resources: Path, work: Path) -> dict:
     return report
 
 
-def install_native(asset: Path, pkg: Path, work: Path, tool: str) -> tuple[str, str, dict]:
+def load_cli_build_summary(binary: Path, version: str, source_pin: dict) -> dict:
+    """Verify a rebuilt CLI binary against its build-cli.py sidecar summary."""
+    if not binary.is_file() or binary.stat().st_size == 0:
+        raise ValueError(f"Rebuilt CLI binary missing or empty: {binary}")
+    sidecar = binary.with_name(binary.name + ".build.json")
+    if not sidecar.is_file():
+        raise ValueError(f"CLI build summary missing ({sidecar.name}); build the binary with "
+                         "packaging/build-cli.py so its provenance is recorded")
+    try:
+        summary = json.loads(sidecar.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"CLI build summary {sidecar.name} is not valid JSON: {error}") from error
+    if summary.get("sha256") != digest(binary):
+        raise ValueError("CLI build summary sha256 does not match the binary; rebuild it with packaging/build-cli.py")
+    if summary.get("version") != version:
+        raise ValueError(f"CLI build summary is for {summary.get('version')!r}, expected {version!r}")
+    if summary.get("commit") != source_pin.get("commit") \
+            or summary.get("tarball_sha256") != source_pin.get("tarball_sha256"):
+        raise ValueError("CLI binary was not built from the source pinned in upstream-lock.json; "
+                         "rebuild it with packaging/build-cli.py")
+    if summary.get("tls_patch") not in ("applied", "upstream-native"):
+        raise ValueError(f"CLI build summary has no usable tls_patch provenance: {summary.get('tls_patch')!r}")
+    return {"source": "rebuilt-from-pinned-upstream", "commit": summary["commit"],
+            "tarball_sha256": summary["tarball_sha256"], "bun_version": summary.get("bun_version") or "",
+            "tls_patch": summary["tls_patch"], "sha256": summary["sha256"]}
+
+
+def install_native(asset: Path, pkg: Path, work: Path, tool: str, cli_binary=None, version=None) -> tuple[str, str, dict, dict]:
     unpack = work / "unpack"
     extract_windows(asset, unpack, tool)
     archives = list(unpack.rglob("app.asar"))
@@ -167,7 +194,18 @@ def install_native(asset: Path, pkg: Path, work: Path, tool: str) -> tuple[str, 
             raise ValueError(f"Required desktop file missing: {file}")
     check_windows_integrity_fuse(desktop)
     report = patch_desktop(resources, work)
-    return desktop.relative_to(pkg).as_posix(), cli.relative_to(pkg).as_posix(), report
+    if cli_binary is not None:
+        # Replace the installer's CLI binary with the one rebuilt from the pinned
+        # source by packaging/build-cli.py (classical-TLS fallback; see there).
+        replacement = Path(cli_binary)
+        if not replacement.is_file() or replacement.stat().st_size == 0:
+            raise ValueError(f"Rebuilt CLI binary missing or empty: {replacement}")
+        shutil.copy2(replacement, cli)
+        (resources / "opencode-cli.version").write_text(version.removeprefix("v") + "\n", encoding="ascii")
+        cli_info = {"source": "rebuilt", "sha256": digest(cli)}
+    else:
+        cli_info = {"source": "official", "sha256": digest(cli)}
+    return desktop.relative_to(pkg).as_posix(), cli.relative_to(pkg).as_posix(), report, cli_info
 
 
 def archive_package(pkg: Path, output: Path) -> Path:
@@ -194,6 +232,23 @@ def build(args) -> Path:
     entry = lock["assets"].get(ASSET)
     if not entry:
         raise ValueError(f"Pinned Windows asset missing from upstream lock: {ASSET}")
+    cli_binary = args.cli_binary or os.environ.get("OPENCODE_CLI_BINARY")
+    cli_build = None
+    if cli_binary:
+        cli_binary = Path(cli_binary).resolve()
+        source_pin = lock.get("source")
+        if not isinstance(source_pin, dict) or not source_pin.get("commit") \
+                or not source_pin.get("tarball_sha256") or not source_pin.get("bun_version"):
+            raise ValueError("packaging/upstream-lock.json has no usable 'source' pin for the rebuilt CLI; "
+                             "run: python scripts/check-upstream.py --refresh-source")
+        cli_build = load_cli_build_summary(cli_binary, version, source_pin)
+    elif not args.allow_official_cli:
+        raise ValueError("A rebuilt CLI binary is required: pass --cli-binary PATH (built by "
+                         "packaging/build-cli.py), because the official installer's binary sends "
+                         "post-quantum TLS ClientHellos that some networks drop (ECONNRESET). "
+                         "Pass --allow-official-cli to embed the unpatched official binary (not for release).")
+    else:
+        print("    WARNING: embedding the UNPATCHED official CLI binary (--allow-official-cli)", flush=True)
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     name = f"opencode-portable-{TARGET}"
@@ -210,7 +265,7 @@ def build(args) -> Path:
         work = Path(temp)
         pkg = work / name
         (pkg / "bin").mkdir(parents=True)
-        desktop_path, cli_path, patches = install_native(asset, pkg, work, tool)
+        desktop_path, cli_path, patches, cli_info = install_native(asset, pkg, work, tool, cli_binary, version)
         for file in ("run.bat", "run.ps1", "update.bat", "update.ps1", "portable.ini", "README.txt"):
             shutil.copy2(ROOT / "portable" / file, pkg / file)
         for directory in RUNTIME_DIRS:
@@ -228,6 +283,8 @@ def build(args) -> Path:
                     "build_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]) if os.environ.get("GITHUB_RUN_ATTEMPT", "").isdigit() else 0,
                     "kind": "desktop", "asset": entry["url"], "asset_checksum": entry["sha256"],
                     "cli": cli_path, "desktop": desktop_path, "patches": patches,
+                    "cli_build": cli_build or {"source": "official-installer", "tls_patch": "none",
+                                                "sha256": cli_info["sha256"]},
                     "autoupdate": {"enabled": True, "repository": PORTABLE_RELEASE_REPOSITORY,
                                    "asset": f"opencode-portable-{TARGET}.zip", "updater": "update.ps1"}}
         (pkg / "BUILD.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -248,6 +305,9 @@ def main():
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--no-archive", action="store_true")
     parser.add_argument("--seven-zip", help="Path to the build-time 7z/7zz executable")
+    parser.add_argument("--cli-binary", help="Rebuilt CLI binary from packaging/build-cli.py (required for release builds)")
+    parser.add_argument("--allow-official-cli", action="store_true",
+                        help="Embed the installer's unpatched CLI binary (debug only; not for release)")
     args = parser.parse_args()
     try:
         build(args)
