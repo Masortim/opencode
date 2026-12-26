@@ -8,6 +8,10 @@ sha256 digest from the GitHub API, and reports whether the pin is behind.
 With --apply it rewrites VERSION and packaging/upstream-lock.json to the new
 release so the scheduled workflow in .github/workflows/auto-update.yml can
 commit the bump and dispatch the normal tested portable release build.
+The lock also pins the release source tree (commit, codeload tarball sha256,
+Bun version) used by packaging/build-cli.py to rebuild the CLI binary with
+the classical-TLS fallback; --apply refreshes it for the new release and
+--refresh-source re-pins it for the current one.
 Fail-closed: a prerelease/draft, a missing asset, an unexpected download
 URL, a missing/malformed digest, a same-version digest change, or an
 upstream version behind the pin all abort without touching the pin.
@@ -15,11 +19,15 @@ upstream version behind the pin all abort without touching the pin.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
+import tarfile
+import tempfile
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +36,28 @@ ASSET = "opencode-desktop-win-x64.exe"
 LOCK_PATH = Path("packaging/upstream-lock.json")
 VERSION_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+BUN_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+
+
+def validate_source_pin(source, repo: str) -> dict:
+    """Validate (and normalize) a lock 'source' block; fail closed on any drift."""
+    if not isinstance(source, dict):
+        raise ValueError("Upstream lock 'source' pin is malformed")
+    commit = source.get("commit") or ""
+    tarball_sha256 = source.get("tarball_sha256") or ""
+    tarball_url = source.get("tarball_url") or ""
+    bun_version = source.get("bun_version") or ""
+    if not COMMIT_RE.fullmatch(commit):
+        raise ValueError(f"Upstream source pin has no valid commit: {commit!r}")
+    if not SHA256_RE.fullmatch(tarball_sha256):
+        raise ValueError("Upstream source pin has no valid tarball_sha256")
+    if tarball_url != f"https://codeload.github.com/{repo}/tar.gz/{commit}":
+        raise ValueError(f"Unexpected source tarball URL in lock: {tarball_url!r}")
+    if not BUN_VERSION_RE.fullmatch(bun_version):
+        raise ValueError(f"Upstream source pin has no valid bun_version: {bun_version!r}")
+    return {"commit": commit, "tarball_sha256": tarball_sha256,
+            "tarball_url": tarball_url, "bun_version": bun_version}
 
 
 def version_key(text: str) -> tuple[int, int, int]:
@@ -45,6 +75,8 @@ def load_current(root: Path) -> tuple[str, dict]:
         raise ValueError("VERSION and packaging/upstream-lock.json must pin the same upstream release")
     if not isinstance(lock.get("assets", {}).get(ASSET), dict):
         raise ValueError(f"Pinned Windows asset missing from upstream lock: {ASSET}")
+    if "source" in lock:
+        validate_source_pin(lock["source"], lock.get("repository") or UPSTREAM_REPO)
     return version, lock
 
 
@@ -82,13 +114,15 @@ def plan_update(payload: dict, current_version: str, lock: dict,
             "latest_version": latest, "url": url, "sha256": sha256, "update_available": True}
 
 
-def apply_plan(root: Path, lock: dict, plan: dict) -> None:
+def apply_plan(root: Path, lock: dict, plan: dict, source: dict | None = None) -> None:
     updated = dict(lock)
     updated["repository"] = plan["repo"]
     updated["version"] = plan["latest_version"]
     assets = dict(lock.get("assets", {}))
     assets[plan["asset"]] = {"url": plan["url"], "sha256": plan["sha256"]}
     updated["assets"] = assets
+    if source is not None:
+        updated["source"] = validate_source_pin(source, plan["repo"])
     (root / "VERSION").write_text(plan["latest_version"] + "\n", encoding="ascii")
     (root / LOCK_PATH).write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
 
@@ -100,6 +134,65 @@ def fetch_latest(repo: str, token: str | None = None) -> dict:
     request = Request(f"https://api.github.com/repos/{repo}/releases/latest", headers=headers)
     with urlopen(request, timeout=30) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _api_json(url: str, token: str | None = None) -> dict:
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "opencode-portable-upstream-check/1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    with urlopen(Request(url, headers=headers), timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def resolve_tag_commit(repo: str, tag: str, token: str | None = None) -> str:
+    """Resolve a release tag to its commit SHA (dereferencing annotated tags)."""
+    ref = _api_json(f"https://api.github.com/repos/{repo}/git/refs/tags/{tag}", token)
+    obj = ref.get("object") or {}
+    sha, kind = obj.get("sha") or "", obj.get("type") or ""
+    if kind == "commit" and COMMIT_RE.fullmatch(sha):
+        return sha
+    if kind == "tag" and COMMIT_RE.fullmatch(sha):
+        tagged = _api_json(f"https://api.github.com/repos/{repo}/git/tags/{sha}", token)
+        target = tagged.get("object") or {}
+        if target.get("type") == "commit" and COMMIT_RE.fullmatch(target.get("sha") or ""):
+            return target["sha"]
+    raise ValueError(f"Could not resolve {repo} tag {tag} to a commit (got type={kind!r} sha={sha!r})")
+
+
+def fetch_source_info(repo: str, tag: str, token: str | None = None) -> dict:
+    """Pin the release source tree: commit, codeload tarball sha256, Bun version.
+
+    Downloads the tag tarball once (to a temp file) to hash it and read the
+    root package.json `packageManager` Bun pin. Fail-closed on any mismatch.
+    """
+    commit = resolve_tag_commit(repo, tag, token)
+    tarball_url = f"https://codeload.github.com/{repo}/tar.gz/{commit}"
+    headers = {"User-Agent": "opencode-portable-upstream-check/1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    with tempfile.TemporaryDirectory(prefix="opencode-source-") as temp:
+        archive = Path(temp) / "source.tar.gz"
+        with urlopen(Request(tarball_url, headers=headers), timeout=120) as response, archive.open("wb") as stream:
+            shutil.copyfileobj(response, stream, 1024 * 1024)
+        digest = hashlib.sha256()
+        with archive.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        tarball_sha256 = digest.hexdigest()
+        bun_version = None
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar.getmembers():
+                parts = [part for part in member.name.split("/") if part not in ("", ".")]
+                if len(parts) == 2 and parts[1] == "package.json" and member.isfile():
+                    root_pkg = json.loads(tar.extractfile(member).read().decode("utf-8"))
+                    package_manager = str(root_pkg.get("packageManager") or "")
+                    if package_manager.startswith("bun@"):
+                        bun_version = package_manager[len("bun@"):]
+                    break
+    if not bun_version or not BUN_VERSION_RE.fullmatch(bun_version):
+        raise ValueError(f"Upstream {tag} source has no usable Bun packageManager pin: {bun_version!r}")
+    return validate_source_pin({"commit": commit, "tarball_sha256": tarball_sha256,
+                                  "tarball_url": tarball_url, "bun_version": bun_version}, repo)
 
 
 def write_github_output(path: str | None, values: dict) -> None:
@@ -117,6 +210,8 @@ def main(argv=None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="Repository root holding VERSION and the lock")
     parser.add_argument("--apply", action="store_true",
                         help="Rewrite VERSION and packaging/upstream-lock.json when upstream is newer")
+    parser.add_argument("--refresh-source", action="store_true",
+                        help="Re-pin only the 'source' block (commit/tarball/Bun) for the currently pinned version")
     parser.add_argument("--github-output", help="Append update_available/current_version/latest_version/changed to this file")
     args = parser.parse_args(argv)
     try:
@@ -126,9 +221,24 @@ def main(argv=None) -> int:
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
         plan = plan_update(fetch_latest(args.repo, token), current, lock, repo=args.repo)
         changed = False
-        if plan["update_available"] and args.apply:
-            apply_plan(args.root, lock, plan)
+        if args.refresh_source:
+            source = fetch_source_info(args.repo, current, token)
+            updated = dict(lock)
+            updated["source"] = source
+            (args.root / LOCK_PATH).write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
             changed = True
+            print(f"Refreshed the source pin for {current}: commit {source['commit'][:12]}..., "
+                  f"tarball sha256 {source['tarball_sha256'][:12]}..., Bun {source['bun_version']}.")
+        elif plan["update_available"] and args.apply:
+            source = fetch_source_info(args.repo, plan["latest_version"], token)
+            apply_plan(args.root, lock, plan, source)
+            changed = True
+        elif not plan["update_available"] and isinstance(lock.get("source"), dict):
+            resolved = resolve_tag_commit(args.repo, current, token)
+            if resolved != lock["source"].get("commit"):
+                raise ValueError(f"Pinned source commit for {current} drifted: lock pins "
+                                 f"{lock['source'].get('commit')!r}, tag now resolves to {resolved!r}; "
+                                 "refusing to proceed - review manually")
         write_github_output(args.github_output, {
             "update_available": "true" if plan["update_available"] else "false",
             "changed": "true" if changed else "false",
@@ -142,7 +252,7 @@ def main(argv=None) -> int:
             print(f"Pinned {plan['current_version']} already matches the latest {args.repo} release.")
         print(json.dumps(plan, indent=2, sort_keys=True))
         return 0
-    except (ValueError, OSError, KeyError) as error:
+    except (ValueError, OSError, KeyError, tarfile.TarError) as error:
         print(f"Upstream check error: {error}", file=sys.stderr)
         return 1
 

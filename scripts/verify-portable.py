@@ -81,6 +81,16 @@ def verify(pkg):
     patches = manifest["patches"]
     if patches.get("environment") != 1 or patches.get("protocol") != 1 or patches.get("consoleMessage") != 1:
         raise ValueError("Required portable environment, protocol, or console-message patches are missing")
+    cli_build = manifest.get("cli_build") or {}
+    if cli_build.get("source") != "rebuilt-from-pinned-upstream":
+        raise ValueError("CLI binary was not rebuilt from pinned upstream source (packaging/build-cli.py); "
+                         "refusing to verify an unpatched official binary")
+    if cli_build.get("tls_patch") not in ("applied", "upstream-native"):
+        raise ValueError("CLI binary lacks TLS-fallback provenance in BUILD.json")
+    if not re.fullmatch(r"[0-9a-f]{40}", cli_build.get("commit") or "") \
+            or not re.fullmatch(r"[0-9a-f]{64}", cli_build.get("tarball_sha256") or "") \
+            or not re.fullmatch(r"[0-9a-f]{64}", cli_build.get("sha256") or ""):
+        raise ValueError("CLI build provenance in BUILD.json is incomplete")
     autoupdate = manifest.get("autoupdate") or {}
     if autoupdate.get("enabled") is not True or not autoupdate.get("repository") or autoupdate.get("updater") != "update.ps1":
         raise ValueError("Portable self-updater is not declared in BUILD.json")
@@ -95,7 +105,14 @@ def verify(pkg):
     archive = Asar(resources / "app.asar")
     if hashlib.sha256(archive.header_string).hexdigest() != patches["asar_header_sha256"]:
         raise ValueError("Patched ASAR header does not match BUILD.json")
-    print("  ok: Electron payload, portable patches and updater removal")
+    cli_exe = pkg / manifest["cli"]
+    if hashlib.sha256(cli_exe.read_bytes()).hexdigest() != cli_build.get("sha256"):
+        raise ValueError("Packaged CLI binary does not match BUILD.json sha256")
+    cli_version_file = cli_exe.parent / "opencode-cli.version"
+    if not cli_version_file.is_file() \
+            or cli_version_file.read_text(encoding="utf-8").strip() != manifest["version"].removeprefix("v"):
+        raise ValueError("Packaged opencode-cli.version does not match BUILD.json version")
+    print("  ok: Electron payload, portable patches, rebuilt CLI provenance and updater removal")
 
     # Electron descendants may briefly retain the inherited smoke-log handle after
     # taskkill returns. Best-effort cleanup prevents that transient Windows lock

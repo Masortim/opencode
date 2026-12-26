@@ -42,7 +42,20 @@ Network failures (ECONNRESET: socket connection closed unexpectedly):
   supported in packaged apps" on every start, and the bundled CLI does
   not honour them either. The updater retries its release check and downloads up to
   4 times with 2/5/10s backoff (a download lands only from a complete
-  .part file, checksum verification stays fail-closed). A reset in the
+  .part file, checksum verification stays fail-closed).
+  A separate built-in workaround covers networks whose DPI drops the
+  post-quantum TLS handshake itself: Bun's ~1.5 KB ClientHello (with the
+  X25519MLKEM768 key share) arrives in two TCP segments and is reset,
+  while small classical hellos pass, so requests hang or fail with
+  ECONNRESET before any response even though curl works. The bundled CLI
+  binary is rebuilt for this portable from the pinned upstream release
+  source with a per-host fallback (the approach of upstream PR #64572,
+  closed unmerged): each host first tries the standard handshake, and only
+  if that fails while the classical one completes does it switch to
+  classical groups (X25519:P-256:P-384) for that and later requests.
+  Certificate verification is unchanged and healthy networks keep
+  post-quantum handshakes. BUILD.json (cli_build) records the provenance;
+  no admin rights, VPN or external DPI-bypass tool is needed. A reset in the
   middle of a model response stream is upstream behaviour and may still
   require resuming the session manually; newer upstream releases classify
   such network failures and retry them, and portable auto-releases pick
@@ -71,7 +84,9 @@ the only update path and it only replaces program files. Manual update is
 still possible: close the app, back up your data, obtain a NEW portable
 folder, then copy data/config/cache/state/desktop/session into it. Never
 replace a live folder or copy an old bin/ over the new one by hand.
-BUILD.json records upstream version, verified download hash and portable patches.
-Upstream binaries/resources are otherwise preserved; licensing: licenses/.
+BUILD.json records upstream version, verified download hash, portable patches
+and the rebuilt CLI provenance (cli_build). Upstream binaries/resources are
+otherwise preserved - the CLI binary is rebuilt from the pinned upstream
+source as described above; licensing: licenses/.
 
 Upstream: https://github.com/anomalyco/opencode (MIT; see LICENSE).

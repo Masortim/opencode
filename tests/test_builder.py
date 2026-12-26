@@ -127,8 +127,8 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(native.read_bytes(), before)
         self.assertTrue(Asar(file).entries["addon.node"]["unpacked"])
 
-    def fixture_repo(self):
-        repo = self.root / "repo"
+    def fixture_repo(self, base=None):
+        repo = (base or self.root) / "repo"
         (repo / "packaging").mkdir(parents=True)
         shutil.copytree(ROOT / "portable", repo / "portable")
         shutil.copytree(ROOT / "licenses", repo / "licenses")
@@ -142,7 +142,8 @@ class BuilderTests(unittest.TestCase):
 
     def args(self, **overrides):
         values = dict(version=None, output=str(self.root / "dist"), no_archive=False,
-                      downloads=str(self.root / "downloads"), offline=True, seven_zip=None)
+                      downloads=str(self.root / "downloads"), offline=True, seven_zip=None,
+                      cli_binary=None, allow_official_cli=False)
         values.update(overrides)
         return argparse.Namespace(**values)
 
@@ -158,8 +159,18 @@ class BuilderTests(unittest.TestCase):
         installer.write_bytes(b"fixture installer")
         lock = {"version": "v2.4.5", "repository": "anomalyco/opencode", "assets": {
             installer.name: {"url": "https://github.com/fixture/" + installer.name,
-                             "sha256": builder.digest(installer)}}}
+                             "sha256": builder.digest(installer)}},
+            "source": {"commit": "c" * 40, "tarball_sha256": "d" * 64,
+                       "tarball_url": "https://codeload.github.com/anomalyco/opencode/tar.gz/" + "c" * 40,
+                       "bun_version": "1.4.4"}}
         (repo / "packaging/upstream-lock.json").write_text(json.dumps(lock))
+        rebuilt = self.root / "rebuilt" / "opencode-cli.exe"
+        rebuilt.parent.mkdir()
+        rebuilt.write_bytes(b"MZ rebuilt CLI fixture")
+        (self.root / "rebuilt" / "opencode-cli.exe.build.json").write_text(json.dumps({
+            "version": "v2.4.5", "target": "windows-x64", "commit": "c" * 40,
+            "tarball_sha256": "d" * 64, "bun_version": "1.4.4", "tls_patch": "applied",
+            "sha256": builder.digest(rebuilt), "size": rebuilt.stat().st_size}))
 
         def fake_extract(_installer, dest, _tool):
             app = dest / "extracted/OpenCode"
@@ -172,15 +183,23 @@ class BuilderTests(unittest.TestCase):
 
         with patch.object(builder, "ROOT", repo), patch.object(builder, "seven_zip", return_value="fake-7z"), \
                 patch.object(builder, "extract_windows", side_effect=fake_extract):
-            pkg = builder.build(self.args())
+            pkg = builder.build(self.args(cli_binary=str(rebuilt)))
             with self.assertRaisesRegex(ValueError, "Refusing to overwrite"):
-                builder.build(self.args())
+                builder.build(self.args(cli_binary=str(rebuilt)))
         manifest = json.loads((pkg / "BUILD.json").read_text())
         self.assertEqual(manifest["target"], "windows-x64")
         self.assertEqual(manifest["kind"], "desktop")
         self.assertEqual(manifest["patches"]["environment"], 1)
         self.assertEqual(manifest["patches"]["consoleMessage"], 1)
         self.assertFalse((pkg / "bin/app/resources/app-update.yml").exists())
+        # The installer's CLI binary is replaced by the rebuilt pinned-source one.
+        self.assertEqual((pkg / "bin/app/resources/opencode-cli.exe").read_bytes(), b"MZ rebuilt CLI fixture")
+        self.assertEqual((pkg / "bin/app/resources/opencode-cli.version").read_text().strip(), "2.4.5")
+        self.assertEqual(manifest["cli_build"]["source"], "rebuilt-from-pinned-upstream")
+        self.assertEqual(manifest["cli_build"]["commit"], "c" * 40)
+        self.assertEqual(manifest["cli_build"]["tarball_sha256"], "d" * 64)
+        self.assertEqual(manifest["cli_build"]["tls_patch"], "applied")
+        self.assertEqual(manifest["cli_build"]["sha256"], builder.digest(rebuilt))
         # Every built/released copy carries the launcher self-updater, on by default.
         for shipped in ("update.ps1", "update.bat", "run.ps1", "run.bat"):
             self.assertTrue((pkg / shipped).is_file(), shipped)
@@ -222,6 +241,77 @@ class BuilderTests(unittest.TestCase):
         executable.write_bytes(b"MZ unsupported runtime")
         with self.assertRaisesRegex(ValueError, "fuse wire not found"):
             builder.check_windows_integrity_fuse(executable)
+
+    def assemble(self, tag, *, with_source=True, rebuilt=None, allow_official_cli=False):
+        """Run a full fixture assembly in an isolated case dir; returns the package path."""
+        case = self.root / tag
+        case.mkdir(parents=True)
+        repo = self.fixture_repo(case)
+        asar = case / "fixture.asar"
+        electron_log = b'''externalApi.onEveryWebContentsEvent("console-message", (event, level, message) => { logger.processMessage({ data: [message], level: levels[level], variables: { processType: "renderer" } }) })'''
+        make_asar(asar, {"out/main/index.js": JS,
+                         "node_modules/electron-log/src/main/initialize.js": electron_log})
+        downloads = case / "downloads"
+        downloads.mkdir()
+        installer = downloads / builder.ASSET
+        installer.write_bytes(b"fixture installer")
+        lock = {"version": "v2.4.5", "repository": "anomalyco/opencode", "assets": {
+            installer.name: {"url": "https://github.com/fixture/" + installer.name,
+                             "sha256": builder.digest(installer)}}}
+        if with_source:
+            lock["source"] = {"commit": "c" * 40, "tarball_sha256": "d" * 64,
+                              "tarball_url": "https://codeload.github.com/anomalyco/opencode/tar.gz/" + "c" * 40,
+                              "bun_version": "1.4.4"}
+        (repo / "packaging/upstream-lock.json").write_text(json.dumps(lock))
+        cli_binary = None
+        if rebuilt is not None:
+            cli_binary = case / "rebuilt" / "opencode-cli.exe"
+            cli_binary.parent.mkdir()
+            cli_binary.write_bytes(b"MZ rebuilt CLI fixture")
+            summary = {"version": "v2.4.5", "target": "windows-x64", "commit": "c" * 40,
+                       "tarball_sha256": "d" * 64, "bun_version": "1.4.4", "tls_patch": "applied",
+                       "sha256": builder.digest(cli_binary), "size": cli_binary.stat().st_size}
+            if rebuilt == "badsha":
+                summary["sha256"] = "e" * 64
+            elif rebuilt == "badpatch":
+                summary["tls_patch"] = "none"
+            if rebuilt != "missing-sidecar":
+                (case / "rebuilt" / "opencode-cli.exe.build.json").write_text(json.dumps(summary))
+            cli_binary = str(cli_binary)
+
+        def fake_extract(_installer, dest, _tool):
+            app = dest / "extracted/OpenCode"
+            resources = app / "resources"
+            resources.mkdir(parents=True)
+            (app / "OpenCode.exe").write_bytes(FUSE)
+            (resources / "opencode-cli.exe").write_bytes(b"MZ CLI fixture")
+            shutil.copy2(asar, resources / "app.asar")
+
+        with patch.object(builder, "ROOT", repo), patch.object(builder, "seven_zip", return_value="fake-7z"), \
+                patch.object(builder, "extract_windows", side_effect=fake_extract):
+            return builder.build(self.args(output=str(case / "dist"), downloads=str(downloads),
+                                           cli_binary=cli_binary, allow_official_cli=allow_official_cli))
+
+    def test_rebuilt_cli_binary_is_required_by_default(self):
+        with self.assertRaisesRegex(ValueError, "rebuilt CLI binary is required"):
+            builder.build(self.args())
+
+    def test_allow_official_cli_embeds_installer_binary_for_debug(self):
+        pkg = self.assemble("official", with_source=False, allow_official_cli=True)
+        self.assertEqual((pkg / "bin/app/resources/opencode-cli.exe").read_bytes(), b"MZ CLI fixture")
+        manifest = json.loads((pkg / "BUILD.json").read_text())
+        self.assertEqual(manifest["cli_build"]["source"], "official-installer")
+        self.assertEqual(manifest["cli_build"]["tls_patch"], "none")
+
+    def test_rebuilt_cli_requires_source_pin_and_valid_summary(self):
+        with self.assertRaisesRegex(ValueError, "no usable 'source' pin"):
+            self.assemble("nosrc", with_source=False, rebuilt="ok")
+        with self.assertRaisesRegex(ValueError, "does not match the binary"):
+            self.assemble("badsha", rebuilt="badsha")
+        with self.assertRaisesRegex(ValueError, "tls_patch"):
+            self.assemble("badpatch", rebuilt="badpatch")
+        with self.assertRaisesRegex(ValueError, "build summary missing"):
+            self.assemble("nosidecar", rebuilt="missing-sidecar")
 
     def test_unknown_version_is_not_silently_built(self):
         with self.assertRaisesRegex(ValueError, "must pin the same"):
