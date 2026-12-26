@@ -70,6 +70,32 @@ class PortableUpdaterTests(unittest.TestCase):
         self.assertIn('"$ShaPath.part"', script)
         self.assertIn("Move-Item -LiteralPath $ZipPart -Destination $ZipPath -Force", script)
 
+    def test_portable_ini_ships_empty_proxy_setting(self):
+        ini = read("portable/portable.ini")
+        self.assertRegex(ini, r"(?m)^PROXY=$")
+        self.assertRegex(ini, r"(?m)^NO_PROXY=$")
+
+    def test_launcher_exports_ini_proxy_to_app_environment(self):
+        script = read("portable/run.ps1")
+        self.assertIn(r"^\s*PROXY\s*=", script)
+        self.assertIn(r"^\s*NO_PROXY\s*=", script)
+        self.assertIn("^(https?|socks4|socks5)://\\S+$", script)
+        self.assertIn("$env:HTTPS_PROXY = $Proxy", script)
+        self.assertIn("$env:HTTP_PROXY = $Proxy", script)
+        self.assertIn("$env:NO_PROXY = $NoProxyList", script)
+        self.assertIn("'localhost', '127.0.0.1', '::1'", script)
+        self.assertIn("not a supported proxy URL", script)
+        # An empty PROXY must leave inherited proxy environment untouched.
+        self.assertNotIn("$env:HTTPS_PROXY = ''", script)
+
+    def test_updater_applies_ini_proxy_to_its_downloads(self):
+        script = read("portable/update.ps1")
+        self.assertIn("function Set-PortableUpdaterProxy", script)
+        self.assertIn("Get-PortableIniValue -Root $Root -Name 'PROXY'", script)
+        self.assertIn("DefaultWebProxy", script)
+        self.assertIn("^https?://\\S+$", script)
+        self.assertIn("Set-PortableUpdaterProxy -Root $Root", script)
+
     def test_launcher_does_not_inject_node_options(self):
         # Regression guard: packaged Electron ignores most NODE_OPTIONs and logs
         # "Most NODE_OPTIONs are not supported in packaged apps" on every start

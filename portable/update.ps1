@@ -29,16 +29,38 @@ function Get-PortableIniValue {
     param([string]$Root, [string]$Name, [string]$DefaultValue = '')
     $Path = Join-Path $Root 'portable.ini'
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $DefaultValue }
+    # Last match wins, mirroring run.ps1: an appended override line beats the
+    # shipped default above it.
+    $Found = $null
     foreach ($Line in Get-Content -LiteralPath $Path) {
         $Trimmed = $Line.Trim()
         if ($Trimmed -eq '' -or $Trimmed.StartsWith('#') -or $Trimmed.StartsWith(';')) { continue }
         $Equals = $Trimmed.IndexOf('=')
         if ($Equals -lt 0) { continue }
         if ($Trimmed.Substring(0, $Equals).Trim() -eq $Name) {
-            return $Trimmed.Substring($Equals + 1).Trim()
+            $Found = $Trimmed.Substring($Equals + 1).Trim()
         }
     }
+    if ($null -ne $Found) { return $Found }
     return $DefaultValue
+}
+
+function Set-PortableUpdaterProxy {
+    param([string]$Root)
+    # The updater speaks .NET Framework HTTP, which honours only http/https
+    # proxies (socks* stays app-only via run.ps1). portable.ini PROXY wins;
+    # otherwise an inherited HTTPS_PROXY is used. Anything else keeps the
+    # system proxy settings exactly as before.
+    $Candidate = Get-PortableIniValue -Root $Root -Name 'PROXY'
+    if (-not $Candidate) { $Candidate = $env:HTTPS_PROXY }
+    if ($Candidate -match '^https?://\S+$') {
+        try {
+            [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy($Candidate)
+            Write-PortableUpdateInfo 'Using the configured http(s) proxy for update downloads'
+        } catch {
+            Write-PortableUpdateWarning "The configured proxy could not be applied to the updater ($($_.Exception.Message)); continuing with the system proxy settings"
+        }
+    }
 }
 
 function ConvertTo-PortableVersion {
@@ -198,6 +220,7 @@ function Invoke-PortableAutoUpdate {
         $RepositoryEnv = [Environment]::GetEnvironmentVariable('OPENCODE_PORTABLE_UPDATE_REPO')
         if (-not [string]::IsNullOrWhiteSpace($RepositoryEnv)) { $Repository = $RepositoryEnv.Trim() }
         if ($Repository -notmatch '^[\w.-]+/[\w.-]+$') { throw "Invalid UPDATE_REPO '$Repository' (expected owner/repo)" }
+        Set-PortableUpdaterProxy -Root $Root
 
         $IntervalHours = 24
         $IntervalText = Get-PortableIniValue -Root $Root -Name 'UPDATE_CHECK_INTERVAL_HOURS' -DefaultValue '24'

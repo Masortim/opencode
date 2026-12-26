@@ -97,6 +97,8 @@ def verify(pkg):
     ini = (pkg / "portable.ini").read_text(encoding="utf-8", errors="replace")
     if not re.search(r"(?m)^AUTOUPDATE=1\s*$", ini):
         raise ValueError("portable.ini must default to AUTOUPDATE=1 so released copies self-update")
+    if not re.search(r"(?m)^PROXY=", ini):
+        raise ValueError("portable.ini must ship a PROXY= setting so users can prescribe a proxy for provider connections")
     resources = (pkg / manifest["cli"]).parent
     if (resources / "app-update.yml").exists():
         raise ValueError("Desktop updater feed must not be present in a portable build")

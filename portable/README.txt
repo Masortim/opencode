@@ -36,6 +36,17 @@ Automatic updates:
   the old launcher without an updater: download the current ZIP once, after
   that every release updates itself.
 
+Proxy for provider connections:
+  Set PROXY in portable.ini (for example PROXY=http://127.0.0.1:7890) and
+  every provider connection made by the app - CLI and desktop alike - goes
+  through that proxy (http://, https://, socks4:// and socks5:// are
+  accepted). NO_PROXY lists hosts that bypass it; localhost, 127.0.0.1 and
+  ::1 are always bypassed. The self-updater uses the same proxy for its
+  downloads when it is http/https. Empty PROXY (the default) changes
+  nothing: system/shell proxy settings keep working as before. Credentials
+  embedded in the proxy URL are stored in plaintext in portable.ini -
+  prefer credential-free local proxies.
+
 Network failures (ECONNRESET: socket connection closed unexpectedly):
   the launcher deliberately does not inject NODE_OPTIONS - packaged
   Electron ignores most Node options and logs "Most NODE_OPTIONs are not
