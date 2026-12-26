@@ -235,7 +235,11 @@ function Invoke-PortableAutoUpdate {
         $IsNewer = $false
         if ($Latest.Version -gt $CurrentParsed.Version) {
             $IsNewer = $true
-        } elseif ($Latest.Version -eq $CurrentParsed.Version) {
+        } elseif ($Latest.Version -eq $CurrentParsed.Version -and $LocalBuildRun -gt 0) {
+            # Same-version rebuilds only replace released copies (BUILD.json build > 0).
+            # A locally built copy (build 0) may already contain newer code than the
+            # latest published release of the same version and must never be
+            # "updated" backwards into it; version bumps above still apply to it.
             if ($Latest.BuildRun -gt $LocalBuildRun) { $IsNewer = $true }
             elseif ($Latest.BuildRun -eq $LocalBuildRun -and $Latest.BuildAttempt -gt $LocalBuildAttempt) { $IsNewer = $true }
         }

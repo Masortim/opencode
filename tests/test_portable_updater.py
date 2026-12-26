@@ -36,6 +36,9 @@ class PortableUpdaterTests(unittest.TestCase):
         self.assertIn("BuildRun", script)
         self.assertIn("BuildAttempt", script)
         self.assertIn("LocalBuildRun", script)
+        # Local (unnumbered) builds must not be replaced by an older published
+        # release of the same upstream version.
+        self.assertIn("$LocalBuildRun -gt 0", script)
 
     def test_launcher_consumes_update_switches_before_app_args(self):
         script = read("portable/run.ps1")
