@@ -67,14 +67,19 @@ try {
     # portable package from this repository's releases instead.
     $env:OPENCODE_DISABLE_AUTOUPDATE = '1'
     # Optional proxy for provider connections (portable.ini PROXY=/NO_PROXY=).
-    # The Bun-based app honours HTTP_PROXY/HTTPS_PROXY/NO_PROXY for its fetch
-    # calls - directly in CLI mode, and in desktop mode through the sidecar,
-    # which inherits this process' environment - so a proxy prescribed in
-    # portable.ini applies to every provider connection. Empty PROXY leaves
-    # any inherited proxy environment untouched.
+    # The Bun-based app honours HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY for
+    # its fetch calls - directly in CLI mode, and in desktop mode through the
+    # sidecar, which inherits this process' environment - so a proxy
+    # prescribed in portable.ini applies to every provider connection (both
+    # spellings are set: some HTTP stacks read only the lowercase names).
+    # Empty PROXY leaves any inherited proxy environment untouched.
     if ($Proxy -match '^(https?|socks4|socks5)://\S+$') {
         $env:HTTPS_PROXY = $Proxy
         $env:HTTP_PROXY = $Proxy
+        $env:ALL_PROXY = $Proxy
+        $env:https_proxy = $Proxy
+        $env:http_proxy = $Proxy
+        $env:all_proxy = $Proxy
         $NoProxyList = ((@($NoProxy -split ',') + @('localhost', '127.0.0.1', '::1')) | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
         $env:NO_PROXY = $NoProxyList
         $env:no_proxy = $NoProxyList
