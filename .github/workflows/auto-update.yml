@@ -1,0 +1,88 @@
+name: Auto-update portable from upstream OpenCode
+
+# Keeps the portable releases following the official anomalyco/opencode
+# releases without any manual version bump: poll upstream's latest stable
+# release, and when it is newer than the pin in VERSION +
+# packaging/upstream-lock.json, commit the bump to main as
+# github-actions[bot] and dispatch the regular tested build-portable.yml
+# release workflow. (A push made with GITHUB_TOKEN does not trigger other
+# workflows, hence the explicit `gh workflow run`; workflow_dispatch is the
+# documented exception.) If a new upstream bundle no longer matches the
+# portable patches, that build fails closed, the previous portable release
+# stays the latest, and already-downloaded copies keep running it.
+
+on:
+  schedule:
+    # Every 6 hours; releases/latest only returns stable releases anyway.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only report whether upstream is newer; do not commit or dispatch a build"
+        type: boolean
+        default: false
+
+concurrency:
+  group: auto-update-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  upstream:
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check official OpenCode releases and bump the pin when newer
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/check-upstream.py --apply --github-output "$GITHUB_OUTPUT"
+      - name: Commit the version bump and dispatch the portable release build
+        if: ${{ steps.upstream.outputs.changed == 'true' && github.ref == 'refs/heads/main' && inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898267+github-actions[bot]@users.noreply.github.com"
+          git diff --stat
+          git add VERSION packaging/upstream-lock.json
+          git commit -m "chore: track upstream OpenCode ${{ steps.upstream.outputs.latest_version }}"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              break
+            fi
+            echo "Push rejected (attempt $attempt); rebasing onto the latest main and retrying."
+            git fetch origin main
+            git rebase origin/main
+          done
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "Could not push the bump to main after retries; aborting without dispatching a build."
+            exit 1
+          fi
+          gh workflow run build-portable.yml --ref main --repo "$GITHUB_REPOSITORY"
+      - name: Report a skipped bump
+        if: ${{ steps.upstream.outputs.changed == 'true' && (github.ref != 'refs/heads/main' || inputs.dry_run == true) }}
+        env:
+          LATEST: ${{ steps.upstream.outputs.latest_version }}
+        run: echo "Upstream $LATEST is newer, but no commit/dispatch was made (dry-run or non-main ref)."
+      - name: Summarize
+        if: ${{ always() && steps.upstream.outputs.latest_version != '' }}
+        env:
+          CURRENT: ${{ steps.upstream.outputs.current_version }}
+          LATEST: ${{ steps.upstream.outputs.latest_version }}
+          CHANGED: ${{ steps.upstream.outputs.changed }}
+        run: |
+          {
+            echo "## Upstream OpenCode tracking"
+            echo ""
+            echo "- Pinned portable version: \`$CURRENT\`"
+            echo "- Latest official release: \`$LATEST\`"
+            echo "- Pin bumped in this run: \`$CHANGED\`"
+          } >> "$GITHUB_STEP_SUMMARY"

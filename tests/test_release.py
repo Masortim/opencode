@@ -89,6 +89,13 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not created by this portable workflow"):
                 release.release("owner/repo", "portable-v2.4.5-r8-a1")
 
+    def test_release_notes_offer_launcher_autoupdate_from_official_releases(self):
+        text = release.notes("v2.4.5", "0" * 40)
+        self.assertIn("run.bat --update", text)
+        self.assertIn("AUTOUPDATE=0", text)
+        self.assertIn("anomalyco/opencode", text)
+        self.assertNotIn("Automatic executable updates and `opencode:` system protocol registration are disabled.", text)
+
     def test_upload_verifies_local_checksum_and_github_digest(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)

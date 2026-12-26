@@ -69,7 +69,7 @@ def verify(pkg):
     manifest = json.loads((pkg / "BUILD.json").read_text(encoding="utf-8"))
     if manifest.get("target") != "windows-x64" or manifest.get("kind") != "desktop":
         raise ValueError("Expected a Windows x64 Electron desktop package")
-    for file in ("run.bat", "run.ps1", "portable.ini", "cli.path", "desktop.path", "VERSION", "README.txt", "LICENSE", "licenses/opencode-MIT.txt"):
+    for file in ("run.bat", "run.ps1", "update.bat", "update.ps1", "portable.ini", "cli.path", "desktop.path", "VERSION", "README.txt", "LICENSE", "licenses/opencode-MIT.txt"):
         if not (pkg / file).is_file():
             raise ValueError(f"Missing package file: {file}")
     for directory in ("data", "config", "cache", "state", "desktop", "session", "tmp", "workspace"):
@@ -81,6 +81,12 @@ def verify(pkg):
     patches = manifest["patches"]
     if patches.get("environment") != 1 or patches.get("protocol") != 1 or patches.get("consoleMessage") != 1:
         raise ValueError("Required portable environment, protocol, or console-message patches are missing")
+    autoupdate = manifest.get("autoupdate") or {}
+    if autoupdate.get("enabled") is not True or not autoupdate.get("repository") or autoupdate.get("updater") != "update.ps1":
+        raise ValueError("Portable self-updater is not declared in BUILD.json")
+    ini = (pkg / "portable.ini").read_text(encoding="utf-8", errors="replace")
+    if not re.search(r"(?m)^AUTOUPDATE=1\s*$", ini):
+        raise ValueError("portable.ini must default to AUTOUPDATE=1 so released copies self-update")
     resources = (pkg / manifest["cli"]).parent
     if (resources / "app-update.yml").exists():
         raise ValueError("Desktop updater feed must not be present in a portable build")
@@ -97,7 +103,8 @@ def verify(pkg):
     with tempfile.TemporaryDirectory(prefix="opencode-verify-", ignore_cleanup_errors=True) as temp:
         home = Path(temp)
         env = os.environ.copy()
-        env.update(HOME=str(home), USERPROFILE=str(home), OPENCODE_PORT="0")
+        # The smoke-tested copy must never phone home or replace itself mid-test.
+        env.update(HOME=str(home), USERPROFILE=str(home), OPENCODE_PORT="0", OPENCODE_PORTABLE_NO_AUTOUPDATE="1")
         env.pop("OPENCODE_PASSWORD", None)
         env.pop("OPENCODE_SERVER_PASSWORD", None)
         command = launcher(pkg) + ["--cli"]

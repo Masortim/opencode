@@ -17,8 +17,9 @@ class WindowsLauncherTests(unittest.TestCase):
         cls.root = Path(cls.temp.name).resolve()  # Windows expands RUNNER~1 in PowerShell's PSScriptRoot.
         cls.pkg = cls.root / "Портативный OpenCode !"
         (cls.pkg / "bin").mkdir(parents=True)
-        for name in ("run.bat", "run.ps1", "portable.ini"):
+        for name in ("run.bat", "run.ps1", "update.bat", "update.ps1", "portable.ini"):
             shutil.copy2(ROOT / "portable" / name, cls.pkg / name)
+        (cls.pkg / "VERSION").write_text("v1.0.0\n", encoding="ascii")
         (cls.pkg / "cli.path").write_text("bin/stub.exe\n", encoding="ascii")
         (cls.pkg / "desktop.path").write_text("bin/stub.exe\n", encoding="ascii")
         source = cls.root / "stub.cs"
@@ -29,7 +30,7 @@ using System.Text;
 public class Stub {
   public static int Main(string[] args) {
     Console.OutputEncoding = new UTF8Encoding(false);
-    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE"})
+    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE"})
       Console.WriteLine(key+"="+Environment.GetEnvironmentVariable(key));
     Console.WriteLine("PWD="+Directory.GetCurrentDirectory());
     for(int i=0;i<args.Length;i++) Console.WriteLine("ARG["+i+"]=<"+args[i]+">");
@@ -48,11 +49,16 @@ public class Stub {
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def run_launcher(self, *args, exit_code=0, batch=False):
+    def run_launcher(self, *args, exit_code=0, batch=False, extra_env=None):
         command = [str(self.pkg / "run.bat")] if batch else [
             "powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.pkg / "run.ps1")]
-        return subprocess.run(command + list(args), cwd=self.cwd, env=dict(os.environ, STUB_EXIT=str(exit_code)),
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        # Background self-update checks stay off in tests (a desktop launch would
+        # otherwise try to download a real portable release); the explicit
+        # --update test below overrides the repo instead and must fail soft.
+        env = dict(os.environ, STUB_EXIT=str(exit_code), OPENCODE_PORTABLE_NO_AUTOUPDATE="1")
+        env.update(extra_env or {})
+        return subprocess.run(command + list(args), cwd=self.cwd, env=env,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
     def test_environment_and_batch_cli_argument_is_consumed(self):
         result = self.run_launcher("--cli", "two words", "Код !", batch=True)
@@ -79,6 +85,33 @@ public class Stub {
         result = self.run_launcher("--serve")
         for i, value in enumerate(["serve", "--hostname", "127.0.0.1", "--port", "0"]):
             self.assertIn(f"ARG[{i}]=<{value}>", result.stdout)
+
+    def test_help_portable_documents_update_switches(self):
+        result = self.run_launcher("--help-portable")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--update", result.stdout)
+        self.assertIn("--no-update", result.stdout)
+        self.assertNotIn("ARG[", result.stdout)
+
+    def test_no_update_switch_is_consumed_and_skips_the_check(self):
+        result = self.run_launcher("--no-update", "--cli", "two words")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OPENCODE_PORTABLE_NO_AUTOUPDATE=1", result.stdout)
+        self.assertIn("ARG[0]=<two words>", result.stdout)
+        self.assertNotIn("<--no-update>", result.stdout)
+        self.assertNotIn("<--cli>", result.stdout)
+
+    def test_update_switch_is_consumed_and_failure_still_launches(self):
+        # Point the updater at a repository that cannot have a release: the
+        # explicit check must fail soft (warning only) and start the stub
+        # with --update removed from the application arguments.
+        result = self.run_launcher(
+            "--update", "--cli", "two words",
+            extra_env={"OPENCODE_PORTABLE_UPDATE_REPO": "nobody/opencode-portable-nonexistent-repo"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ARG[0]=<two words>", result.stdout)
+        self.assertNotIn("<--update>", result.stdout)
+        self.assertNotIn("<--cli>", result.stdout)
 
 
 if __name__ == "__main__":

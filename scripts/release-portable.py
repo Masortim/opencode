@@ -77,7 +77,16 @@ This is not an OS sandbox: Git/SSH, plugins, projects and OS keychains are not v
 Credentials/cookies may require signing in again after moving to another account/computer.
 Windows paths and credentials follow the current Windows account and machine.
 
-Automatic executable updates and `opencode:` system protocol registration are disabled.
+The upstream Electron updater and `opencode:` system protocol registration remain disabled
+inside the app. Instead the portable launcher self-updates the whole package: on interactive
+launches it checks this repository's latest portable release (throttled, default every 24h),
+and when a newer portable build is available - those are built automatically from newer
+official `anomalyco/opencode` releases by a scheduled workflow - it downloads the ZIP and
+its `.sha256`, verifies checksum/digest/size, and replaces only the program files in place.
+`data/config/cache/state/desktop/session/tmp/workspace` and `portable.ini` are preserved.
+Opt out with `AUTOUPDATE=0` in `portable.ini` or `--no-update` for one launch; force a check
+with `run.bat --update` or `update.bat`. Portable copies downloaded before the launcher had
+an updater need one manual download of this ZIP; every release from now on updates itself.
 See `BUILD.json` inside the ZIP for hashes, provenance and patch details; see the repository README for build/update instructions.
 Previous **automation-managed portable releases** are removed only after this release is complete and published.
 """
