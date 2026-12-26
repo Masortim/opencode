@@ -1,13 +1,13 @@
-OpenCode Portable for Windows x64 (Electron desktop)
+OpenCode Portable for Windows x64 (Rune desktop)
 ====================================================
 
 Extract the WHOLE ZIP into a writable folder, then run run.bat.
-Do not start bin/app/OpenCode.exe directly: the launcher configures portable
+Do not start bin/app/opencode-desktop.exe directly: the launcher configures portable
 paths. Node, Python and 7-Zip are not needed to run the finished package.
 
 Modes (run.bat / run.ps1):
-  run.bat             Electron desktop (default)
-  run.bat --desktop   Require Electron desktop
+  run.bat             Desktop (Rune, default)
+  run.bat --desktop   Require the desktop app
   run.bat --cli       CLI/TUI in the current working directory
   run.bat --cli debug paths
   run.bat --serve     Explicitly start the local web server
@@ -59,10 +59,10 @@ Proxy for provider connections:
   provider's own explanation instead of the generic wrapper message.
 
 Network failures (ECONNRESET: socket connection closed unexpectedly):
-  the launcher deliberately does not inject NODE_OPTIONS - packaged
-  Electron ignores most Node options and logs "Most NODE_OPTIONs are not
-  supported in packaged apps" on every start, and the bundled CLI does
-  not honour them either. The updater retries its release check and downloads up to
+  the launcher deliberately does not inject NODE_OPTIONS - the bundled CLI
+  does not honour them, and the packaged desktop shell does not apply them
+  either (older Electron builds logged "Most NODE_OPTIONs are not supported
+  in packaged apps" on every start). The updater retries its release check and downloads up to
   4 times with 2/5/10s backoff (a download lands only from a complete
   .part file, checksum verification stays fail-closed).
   A separate built-in workaround covers networks whose DPI drops the
@@ -90,8 +90,8 @@ Local application data:
             opencode.jsonc exists yet; an existing config is never overwritten)
   cache/    caches and downloaded tools
   state/    CLI state
-  desktop/  Electron userData/compile-cache
-  session/  Electron sessionData
+  desktop/  Rune desktop profile (RUNE_DIRS_ROOT), staged CLI copies
+  session/  desktop session data
   tmp/      application temporary files
   workspace/ optional place for projects (not forced as working directory)
 
@@ -100,14 +100,14 @@ plugins and project files remain on the host. Windows DPAPI may bind credentials
 or cookies to the current account/computer; moving the folder may require
 signing in again. AI features require provider configuration and network access.
 
-The upstream Electron auto-update and automatic opencode: protocol
+The upstream desktop auto-update and automatic opencode: protocol
 registration stay disabled; the portable launcher's own updater (above) is
 the only update path and it only replaces program files. Manual update is
 still possible: close the app, back up your data, obtain a NEW portable
 folder, then copy data/config/cache/state/desktop/session into it. Never
 replace a live folder or copy an old bin/ over the new one by hand.
-BUILD.json records upstream version, verified download hash, portable patches
-and the rebuilt CLI provenance (cli_build). Upstream binaries/resources are
+BUILD.json records upstream version, verified download hash, the desktop
+payload kind and the rebuilt CLI provenance (cli_build). Upstream binaries/resources are
 otherwise preserved - the CLI binary is rebuilt from the pinned upstream
 source as described above; licensing: licenses/.
 

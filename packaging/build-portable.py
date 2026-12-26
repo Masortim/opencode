@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Assemble the Windows x64 OpenCode desktop portable package without installing it.
+"""Assemble the Windows x64 OpenCode desktop portable package.
 
-Build dependencies: Python 3.10+, Node 22.12+ with `npm ci`, and 7-Zip.
-The installer is only opened as an archive; its setup program is never run.
+Upstream v2.6.7 ships the "Rune" native desktop inside a Rust setup binary
+with an embedded .tar.zst payload. The setup is run silently
+(`--silent --dir <scratch>`) to unpack the app into a scratch folder; it is
+never installed into a real location. Build dependencies: Python 3.10+ on a
+Windows host (the setup is a Windows binary; unit tests fake the unpack seam).
 """
 from __future__ import annotations
 
@@ -22,7 +25,6 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 import zipfile
 
-from asar import Asar
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "windows-x64"
@@ -85,69 +87,42 @@ def safe_path(root: Path, name: str) -> Path:
     return result
 
 
-def seven_zip(explicit=None) -> str:
-    candidates = [explicit, shutil.which("7z"), shutil.which("7zz"), shutil.which("7za")]
-    if os.name == "nt":
-        candidates.append(str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "7-Zip/7z.exe"))
-    for value in candidates:
-        if value and Path(value).is_file():
-            return str(Path(value).resolve())
-    raise ValueError("Windows assembly requires 7-Zip at build time only (use --seven-zip PATH)")
+DESKTOP_EXE = "opencode-desktop.exe"
+CLI_EXE = "opencode-cli.exe"
 
 
-def extract_windows(installer: Path, dest: Path, tool: str):
-    # Electron-builder's NSIS installer contains the runtime as app-64.7z.
-    # Extract as DATA. Never run /S, msiexec, an installer, or registry-writing code.
-    outer = dest.parent / "nsis"
-    subprocess.run([tool, "x", "-y", f"-o{outer}", str(installer)], check=True, stdout=subprocess.DEVNULL)
-    matches = list(outer.rglob("app-64.7z"))
-    if not matches:
-        matches = list(outer.rglob("staged.7z"))
-    if not matches:
-        raise ValueError("NSIS payload app-64.7z not found; unsupported upstream installer layout")
-    subprocess.run([tool, "x", "-y", f"-o{dest}", str(matches[0])], check=True, stdout=subprocess.DEVNULL)
+def run_windows_setup(installer: Path, dest: Path, log_path: Path):
+    # The upstream setup (opencode-rune-setup.exe) unpacks its embedded app
+    # payload on --silent --dir <folder>; without --launch/--desktop-shortcut
+    # it only writes the app folder (plus per-user registration inside the
+    # throwaway builder profile) and exits. Upstream's own unpacker cannot
+    # drift from the payload format the way archive scraping could.
+    if os.name != "nt":
+        raise ValueError("Extracting the Windows setup payload requires a Windows host")
+    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        result = subprocess.run([str(installer), "--silent", "--dir", str(dest), "--log", str(log_path)],
+                                timeout=900, capture_output=True, text=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"Windows setup payload extraction failed to run: {error}") from error
+    if result.returncode != 0:
+        tail = ""
+        if log_path.is_file():
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+        raise ValueError(f"Windows setup exited {result.returncode} while unpacking the payload: {tail.strip()}")
 
 
-def check_windows_integrity_fuse(executable: Path):
-    # Rewriting app.asar is safe only when Electron does not enforce the OLD embedded hash.
-    import mmap
-    sentinel = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"
-    with executable.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        offset = data.find(sentinel)
-        if offset < 0:
-            raise ValueError("Electron fuse wire not found; unsupported Windows runtime")
-        start = offset + len(sentinel)
-        wire = data[start:start + 7]
-        if len(wire) < 7 or wire[0] != 1 or wire[1] <= 4 or wire[6] != ord("0"):
-            raise ValueError("Windows ASAR integrity validation is enabled/unknown; refusing to ship a stale embedded hash")
-
-
-def patch_desktop(resources: Path, work: Path) -> dict:
-    archive = Asar(resources / "app.asar")
-    tree = work / "asar-tree"
-    console_logger = [name for name in archive.entries if name.endswith("node_modules/electron-log/src/main/initialize.js")]
-    if len(console_logger) != 1:
-        raise ValueError(f"Expected one electron-log console handler in app.asar, found {len(console_logger)}")
-    for name in archive.entries:
-        if (name.startswith("out/main/") and name.endswith((".js", ".mjs", ".cjs"))) or name in console_logger:
-            target = safe_path(tree, name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(archive.read(name))
-    if not (tree / "out/main").is_dir():
-        raise ValueError("No out/main bundles in app.asar; unsupported upstream layout")
-    result = subprocess.run(["node", str(ROOT / "packaging/patch-desktop.mjs"), str(tree)],
-                            text=True, capture_output=True)
-    if result.returncode:
-        raise ValueError(f"Portable desktop patch failed: {result.stderr.strip()}")
-    report = json.loads(result.stdout)
-    if report.get("consoleMessage") != 1:
-        raise ValueError("Expected exactly one legacy electron-log console-message handler to patch")
-    changes = {name: safe_path(tree, name).read_bytes() for name in report["files"]}
-    report["asar_header_sha256"] = archive.rewrite(changes)
-    feed = resources / "app-update.yml"
-    report["updater_feed_removed"] = feed.exists()
-    feed.unlink(missing_ok=True)
-    return report
+def find_app_root(staged: Path) -> Path:
+    # After a silent install the destination folder itself is the app folder;
+    # tolerate a single wrapping folder, mirroring upstream's unpack logic.
+    if not staged.is_dir():
+        raise ValueError(f"Setup payload folder missing: {staged}")
+    if (staged / DESKTOP_EXE).is_file():
+        return staged
+    candidates = [entry for entry in staged.iterdir() if entry.is_dir() and (entry / DESKTOP_EXE).is_file()]
+    if len(candidates) == 1:
+        return candidates[0]
+    raise ValueError(f"App folder with {DESKTOP_EXE} not found under the unpacked setup payload; unsupported upstream layout")
 
 
 def load_cli_build_summary(binary: Path, version: str, source_pin: dict) -> dict:
@@ -177,31 +152,33 @@ def load_cli_build_summary(binary: Path, version: str, source_pin: dict) -> dict
             "tls_patch": summary["tls_patch"], "sha256": summary["sha256"]}
 
 
-def install_native(asset: Path, pkg: Path, work: Path, tool: str, cli_binary=None, version=None) -> tuple[str, str, dict, dict]:
-    unpack = work / "unpack"
-    extract_windows(asset, unpack, tool)
-    archives = list(unpack.rglob("app.asar"))
-    if len(archives) != 1:
-        raise ValueError(f"Expected one app.asar, found {len(archives)}")
-    original_resources = archives[0].parent
+def install_native(asset: Path, pkg: Path, work: Path, cli_binary=None, version=None) -> tuple[str, str, dict, dict]:
+    staged = work / "setup-app"
+    run_windows_setup(asset, staged, work / "setup-install.log")
+    app_src = find_app_root(staged)
     app = pkg / "bin/app"
-    shutil.move(str(original_resources.parent), app)
-    resources = app / "resources"
-    desktop = app / "OpenCode.exe"
-    cli = resources / "opencode-cli.exe"
-    for file in (desktop, cli, resources / "app.asar"):
+    app.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(app_src), str(app))
+    desktop = app / DESKTOP_EXE
+    cli = app / CLI_EXE
+    for file in (desktop, cli):
         if not file.is_file() or file.stat().st_size == 0:
             raise ValueError(f"Required desktop file missing: {file}")
-    check_windows_integrity_fuse(desktop)
-    report = patch_desktop(resources, work)
+    # No Electron-era bundle patches apply to the Rune shell: portable roots
+    # come from RUNE_DIRS_ROOT (set by run.ps1), the opencode:// protocol is
+    # only registered by the installer (which a portable copy never runs),
+    # and the built-in updater honours OPENCODE_DISABLE_AUTOUPDATE=1.
+    report = {"desktop_kind": "rune", "extraction": "official-setup-silent"}
     if cli_binary is not None:
         # Replace the installer's CLI binary with the one rebuilt from the pinned
         # source by packaging/build-cli.py (classical-TLS fallback; see there).
+        # Rune resolves the bundled CLI beside the desktop exe and stages its
+        # own fingerprinted copy under the data dir on first run.
         replacement = Path(cli_binary)
         if not replacement.is_file() or replacement.stat().st_size == 0:
             raise ValueError(f"Rebuilt CLI binary missing or empty: {replacement}")
         shutil.copy2(replacement, cli)
-        (resources / "opencode-cli.version").write_text(version.removeprefix("v") + "\n", encoding="ascii")
+        (app / "opencode-cli.version").write_text(version.removeprefix("v") + "\n", encoding="ascii")
         cli_info = {"source": "rebuilt", "sha256": digest(cli)}
     else:
         cli_info = {"source": "official", "sha256": digest(cli)}
@@ -255,9 +232,6 @@ def build(args) -> Path:
     dest = output / name
     if dest.exists() or (not args.no_archive and (output / f"{name}.zip").exists()):
         raise ValueError(f"Refusing to overwrite {dest} or its archive (it may contain user data). Use a new --output.")
-    if not (ROOT / "node_modules/acorn").is_dir() or not shutil.which("node"):
-        raise ValueError("Windows assembly requires Node 22.12+ and `npm ci` in the repository first")
-    tool = seven_zip(args.seven_zip)
     cache = Path(args.downloads).resolve() if args.downloads else output / ".downloads" / version
     asset = download(entry["url"], cache / entry["url"].rsplit("/", 1)[-1], entry["sha256"], args.offline)
     print(f"==> OpenCode {version}: Windows x64 desktop", flush=True)
@@ -265,7 +239,7 @@ def build(args) -> Path:
         work = Path(temp)
         pkg = work / name
         (pkg / "bin").mkdir(parents=True)
-        desktop_path, cli_path, patches, cli_info = install_native(asset, pkg, work, tool, cli_binary, version)
+        desktop_path, cli_path, patches, cli_info = install_native(asset, pkg, work, cli_binary, version)
         for file in ("run.bat", "run.ps1", "update.bat", "update.ps1", "portable.ini", "README.txt"):
             shutil.copy2(ROOT / "portable" / file, pkg / file)
         for directory in RUNTIME_DIRS:
@@ -304,7 +278,6 @@ def main():
     parser.add_argument("--downloads", help="Verified Windows installer cache (also usable offline)")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--no-archive", action="store_true")
-    parser.add_argument("--seven-zip", help="Path to the build-time 7z/7zz executable")
     parser.add_argument("--cli-binary", help="Rebuilt CLI binary from packaging/build-cli.py (required for release builds)")
     parser.add_argument("--allow-official-cli", action="store_true",
                         help="Embed the installer's unpatched CLI binary (debug only; not for release)")

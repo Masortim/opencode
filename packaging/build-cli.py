@@ -45,14 +45,23 @@ import re
 import shutil
 import subprocess
 import sys
+import struct
 import tarfile
 import tempfile
+import zipfile
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 PATCH_FILE = ROOT / "packaging" / "patches" / "tls-fallback.ts"
 TARGET = "windows-x64"
+# The official CLI zip of the pinned release. Its binary embeds the Rune Web
+# bundle (packages/cli/src/app-archive.ts: u32 index length + JSON index +
+# brotli bodies) that upstream's CLI build embeds via OPENCODE_WEB_DIR;
+# carving that archive out of the official binary lets our patched rebuild
+# keep the browser-served web UI without a Rust/wasm toolchain build.
+CLI_ZIP_ASSET = "opencode-windows-x64.zip"
+WEB_REQUIRED_ASSETS = ("index.html", "boot.js", "app.js", "app_bg.wasm")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
@@ -112,9 +121,15 @@ export * as ClientTls from "./client-tls.bun.js\""""
 
 
 # Provider-retry patch anchors (see apply_provider_retry_patch). Byte-identical
-# to the pinned v2.4.5 tree or the build fails closed.
+# to the pinned v2.6.7 tree or the build fails closed.
 PROVIDER_ERROR_DETAILS_OLD = """export function classifyProviderFailure(input: ProviderFailure): AIError["reason"] {
-  const details = { message: input.message, body: input.rawBody, http: input.http, cause: input.cause }"""
+  const details = {
+    message: input.message,
+    body: input.rawBody,
+    http: input.http,
+    cause: input.cause,
+    code: reportedCode(input.rawBody, input.http),
+  }"""
 
 PROVIDER_ERROR_DETAILS_NEW = """// Gateways such as OpenRouter wrap upstream failures in a generic
 // "Provider returned error" message and put the actionable explanation
@@ -142,33 +157,33 @@ const providerRetryAfterMs = (input: ProviderFailure): number | undefined => {
 }
 
 export function classifyProviderFailure(input: ProviderFailure): AIError["reason"] {
-  const details = { message: providerMessageFromRaw(input), body: input.rawBody, http: input.http, cause: input.cause }
+  const details = {
+    message: providerMessageFromRaw(input),
+    body: input.rawBody,
+    http: input.http,
+    cause: input.cause,
+    code: reportedCode(input.rawBody, input.http),
+  }
   const retryAfterMs = providerRetryAfterMs(input)"""
 
-PROVIDER_QUOTA_OLD = "return new QuotaExceededError({ ...details, retryAfterMs: input.retryAfterMs })"
-PROVIDER_QUOTA_NEW = "return new QuotaExceededError({ ...details, retryAfterMs })"
+PROVIDER_QUOTA_OLD = "return new AIError.QuotaExceeded({ ...details, retryAfterMs: input.retryAfterMs })"
+PROVIDER_QUOTA_NEW = "return new AIError.QuotaExceeded({ ...details, retryAfterMs })"
 
-PROVIDER_RATELIMIT_OLD = """    return new RateLimitError({
+PROVIDER_RATELIMIT_OLD = """    return new AIError.RateLimit({
       ...details,
       retryAfterMs: input.retryAfterMs,
       rateLimit: input.rateLimit,
     })"""
 
-PROVIDER_RATELIMIT_NEW = """    return new RateLimitError({
+PROVIDER_RATELIMIT_NEW = """    return new AIError.RateLimit({
       ...details,
       retryAfterMs,
       rateLimit: input.rateLimit,
     })"""
 
-PROVIDER_INTERNAL_OLD = """    return new ProviderInternalError({
-      ...details,
-      retryAfterMs: input.retryAfterMs,
-    })"""
+PROVIDER_INTERNAL_OLD = 'return new AIError.Provider({ ...details, problem: "internal", retryAfterMs: input.retryAfterMs })'
 
-PROVIDER_INTERNAL_NEW = """    return new ProviderInternalError({
-      ...details,
-      retryAfterMs,
-    })"""
+PROVIDER_INTERNAL_NEW = 'return new AIError.Provider({ ...details, problem: "internal", retryAfterMs })'
 
 RETRY_AFTER_MAX_OLD = 'const RETRY_AFTER_MAX = Duration.toMillis("15 minutes")'
 
@@ -176,7 +191,7 @@ RETRY_AFTER_MAX_NEW = RETRY_AFTER_MAX_OLD + """
 
 /**
  * Extra waiting granted after the general retry allowance is spent on a
- * provider capacity failure (RateLimit/ProviderInternal): shared upstream
+ * provider capacity failure (RateLimit, or internal Provider failures): shared upstream
  * pools behind gateways (e.g. free-tier models) stay saturated for minutes
  * while still asking clients to retry shortly, so a few increasingly spaced
  * attempts get about three more minutes before the error surfaces.
@@ -197,10 +212,10 @@ POLICY_EXHAUSTED_OLD = """      if (!next) return undefined
       const [, duration] = next"""
 
 POLICY_EXHAUSTED_NEW = """      if (!next) {
-        const tag = input.cause.reason._tag
+        const reason = input.cause.reason
         const requested = retryAfter(input)
         if (!input.retry) return undefined
-        if (tag !== "RateLimit" && !(tag === "ProviderInternal" && requested !== undefined)) return undefined
+        if (reason._tag !== "RateLimit" && !(reason._tag === "Provider" && reason.problem === "internal" && requested !== undefined)) return undefined
         const gap = Math.max(
           Math.min(30_000, 5_000 * 2 ** providerRetries),
           requested === undefined ? 0 : Math.min(requested, 60_000),
@@ -246,6 +261,112 @@ def download(url: str, dest: Path, expected: str, offline=False) -> Path:
     finally:
         part.unlink(missing_ok=True)
     return dest
+
+
+def carve_app_archive(data: bytes) -> bytes:
+    """Locate the embedded Rune Web AppArchive inside a compiled CLI binary.
+
+    Format (packages/cli/src/app-archive.ts): little-endian u32 byte length of
+    a JSON index, the index mapping asset path -> [offset, length] within the
+    brotli-compressed body that follows, all stored verbatim in the binary.
+    Every candidate is validated structurally (length prefix matches, index
+    parses, required assets present, ranges in bounds); if none validates we
+    fail closed rather than guess.
+    """
+    needle = b'"app_bg.wasm":['
+    start = 0
+    while True:
+        hit = data.find(needle, start)
+        if hit < 0:
+            break
+        start = hit + 1
+        # Walk back to candidate object starts (b'{"') near the needle.
+        window = max(0, hit - 1024 * 1024)
+        probe = hit
+        while True:
+            brace = data.rfind(b'{"', window, probe)
+            if brace < 0 or brace < 4:
+                break
+            probe = brace
+            (index_len,) = struct.unpack_from("<I", data, brace - 4)
+            index_end = brace + index_len
+            if index_len == 0 or index_end > len(data):
+                continue
+            try:
+                index = json.loads(data[brace:index_end].decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(index, dict):
+                continue
+            if any(key not in index for key in WEB_REQUIRED_ASSETS):
+                continue
+            valid = True
+            total = 0
+            for entry in index.values():
+                if not (isinstance(entry, list) and len(entry) == 2
+                        and all(isinstance(value, int) and value >= 0 for value in entry)):
+                    valid = False
+                    break
+                offset, size = entry
+                if offset != total:  # entries are packed back to back
+                    valid = False
+                    break
+                total += size
+            if not valid or brace - 4 + 4 + index_len + total > len(data):
+                continue
+            return data[brace - 4:index_end + total]
+    raise ValueError("Rune Web app archive not found in the official CLI binary; "
+                     "upstream embedding layout changed - review manually")
+
+
+WEB_DECODE_SCRIPT = """
+import { brotliDecompressSync } from "node:zlib"
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs"
+import path from "node:path"
+const [archivePath, destDir] = process.argv.slice(2)
+const archive = readFileSync(archivePath)
+const indexLength = archive.readUInt32LE(0)
+const index = JSON.parse(archive.subarray(4, 4 + indexLength).toString("utf8"))
+const bodyStart = 4 + indexLength
+for (const [key, [offset, size]] of Object.entries(index)) {
+  const parts = key.split("/").filter((part) => part && part !== ".")
+  if (parts.includes("..") || path.isAbsolute(key)) throw new Error(`unsafe asset path: ${key}`)
+  const target = path.join(destDir, ...parts)
+  mkdirSync(path.dirname(target), { recursive: true })
+  writeFileSync(target, brotliDecompressSync(archive.subarray(bodyStart + offset, bodyStart + offset + size)))
+}
+"""
+
+
+def extract_web_assets(cli_zip: Path, bun: Path, work: Path) -> Path:
+    """Carve the Rune Web bundle out of the official CLI zip into work/web.
+
+    The zip (pinned by sha256 in the lock) contains the official CLI binary;
+    its embedded AppArchive is carved, validated, then decoded to plain files
+    with the pinned Bun (the same runtime upstream's build uses), producing
+    the directory build.ts expects via OPENCODE_WEB_DIR.
+    """
+    with zipfile.ZipFile(cli_zip) as archive:
+        names = [name for name in archive.namelist()
+                 if Path(name).name in ("opencode.exe", "opencode") and not name.endswith("/")]
+    if len(names) != 1:
+        raise ValueError(f"Expected exactly one CLI binary in {CLI_ZIP_ASSET}, found {len(names)}")
+    with zipfile.ZipFile(cli_zip) as archive:
+        binary = archive.read(names[0])
+    blob = carve_app_archive(binary)
+    archive_file = work / "web-app-archive.bin"
+    archive_file.write_bytes(blob)
+    web_dir = work / "web"
+    web_dir.mkdir(parents=True, exist_ok=True)
+    script_file = work / "decode-web-assets.mjs"
+    script_file.write_text(WEB_DECODE_SCRIPT, encoding="utf-8")
+    subprocess.run([str(bun), str(script_file), str(archive_file), str(web_dir)],
+                   check=True, capture_output=True, text=True)
+    for asset in WEB_REQUIRED_ASSETS:
+        file = web_dir / asset
+        if not file.is_file() or file.stat().st_size == 0:
+            raise ValueError(f"Carved Rune Web bundle is missing {asset}; refusing to build a web-less CLI")
+    return web_dir
 
 
 def load_source_pin(lock: dict, repo: str) -> dict:
@@ -431,7 +552,7 @@ def apply_provider_retry_patch(tree: Path) -> str:
     retry_text = retry_file.read_text(encoding="utf-8")
     error_patched = "providerMessageFromRaw(input)" in error_text
     retry_patched = "PROVIDER_WAIT_MAX_MS" in retry_text and "providerWaitMs" in retry_text
-    error_unpatched = "message: input.message, body: input.rawBody" in error_text
+    error_unpatched = "message: input.message," in error_text
     retry_unpatched = "if (!next) return undefined" in retry_text
     if error_patched and retry_patched and not error_unpatched and not retry_unpatched:
         return "already-applied"
@@ -523,6 +644,23 @@ def build(args) -> dict:
         print(f"    TLS handshake fallback: {patch_mode}", flush=True)
         retry_patch_mode = apply_provider_retry_patch(src)
         print(f"    Provider error/retry patch: {retry_patch_mode}", flush=True)
+        web_assets_mode = "skipped"
+        if not args.skip_web_ui:
+            # Upstream's CLI build embeds the Rune Web bundle; without it the
+            # binary serves no browser UI. Reuse the official bundle of this
+            # exact release (pinned zip asset) instead of building the Rust/
+            # wasm web app here: carve its embedded archive and hand the
+            # decoded files to build.ts via OPENCODE_WEB_DIR.
+            cli_zip_pin = (lock.get("assets") or {}).get(CLI_ZIP_ASSET)
+            if not isinstance(cli_zip_pin, dict) or not cli_zip_pin.get("sha256"):
+                raise ValueError(f"upstream-lock.json has no pinned {CLI_ZIP_ASSET} asset; "
+                                 "run: python scripts/check-upstream.py --apply")
+            cli_zip = download(cli_zip_pin["url"], downloads / CLI_ZIP_ASSET,
+                               cli_zip_pin["sha256"], args.offline)
+            web_dir = extract_web_assets(cli_zip, bun, work)
+            env["OPENCODE_WEB_DIR"] = str(web_dir)
+            web_assets_mode = "official-cli-archive"
+            print(f"    Rune Web bundle: {web_assets_mode}", flush=True)
         print("   Installing dependencies (bun install --frozen-lockfile)...", flush=True)
         subprocess.run([str(bun), "install", "--frozen-lockfile"], cwd=src, env=env, check=True)
         # No --skip-install: upstream's build script installs the cross-platform
@@ -552,6 +690,7 @@ def build(args) -> dict:
         summary = {"version": version, "target": args.target, "commit": pin["commit"],
                    "tarball_sha256": pin["tarball_sha256"], "bun_version": pin["bun_version"],
                    "tls_patch": patch_mode, "provider_retry_patch": retry_patch_mode,
+                   "web_assets": web_assets_mode,
                    "sha256": digest(binary),
                    "size": binary.stat().st_size}
         output = Path(args.output).resolve()

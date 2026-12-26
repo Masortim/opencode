@@ -48,6 +48,8 @@ class PortableUpdaterTests(unittest.TestCase):
         self.assertIn("update.ps1", script)
         # Upstream in-app autoupdate stays off; the launcher updater replaces it.
         self.assertIn("$env:OPENCODE_DISABLE_AUTOUPDATE = '1'", script)
+        # Rune desktop (>= v2.6.7) roots all of its writes at RUNE_DIRS_ROOT.
+        self.assertIn('$env:RUNE_DIRS_ROOT = "$Root\\desktop"', script)
         # A relaunch must not loop into another check.
         self.assertIn("'--no-update'", script)
 

@@ -15,12 +15,23 @@ spec.loader.exec_module(upstream)
 
 SHA_A = "a" * 64
 SHA_B = "b" * 64
+SHA_C = "c" * 64
+
+
+def _asset_entry(tag, name, sha, repo=upstream.UPSTREAM_REPO):
+    return {"name": name, "digest": f"sha256:{sha}",
+            "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{name}"}
 
 
 def payload(tag="v2.6.7", sha=SHA_B, asset=upstream.ASSET, repo=upstream.UPSTREAM_REPO, **extra):
-    data = {"tag_name": tag, "draft": False, "prerelease": False,
-            "assets": [{"name": asset, "digest": f"sha256:{sha}",
-                        "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{asset}"}]}
+    # By default the payload carries every pinned asset (desktop exe `sha`,
+    # CLI zip SHA_C); an explicit `asset` narrows it to that single asset.
+    if asset == upstream.ASSET:
+        entries = [_asset_entry(tag, upstream.ASSET, sha, repo),
+                   _asset_entry(tag, upstream.CLI_ZIP_ASSET, SHA_C, repo)]
+    else:
+        entries = [_asset_entry(tag, asset, sha, repo)]
+    data = {"tag_name": tag, "draft": False, "prerelease": False, "assets": entries}
     data.update(extra)
     return data
 
@@ -31,9 +42,12 @@ SOURCE = {"commit": "c" * 40, "tarball_sha256": "d" * 64,
 
 
 def lock(version="v2.4.5", sha=SHA_A, source=None):
-    data = {"repository": upstream.UPSTREAM_REPO, "version": version,
-            "assets": {upstream.ASSET: {"url": f"https://github.com/{upstream.UPSTREAM_REPO}/releases/download/{version}/{upstream.ASSET}",
-                                        "sha256": sha}}}
+    repo = upstream.UPSTREAM_REPO
+    data = {"repository": repo, "version": version,
+            "assets": {upstream.ASSET: {"url": f"https://github.com/{repo}/releases/download/{version}/{upstream.ASSET}",
+                                        "sha256": sha},
+                       upstream.CLI_ZIP_ASSET: {"url": f"https://github.com/{repo}/releases/download/{version}/{upstream.CLI_ZIP_ASSET}",
+                                                "sha256": SHA_C}}}
     if source is not None:
         data["source"] = source
     return data
@@ -101,6 +115,44 @@ class CheckUpstreamTests(unittest.TestCase):
             current, reloaded = upstream.load_current(root)
             self.assertEqual(current, "v2.6.7")
             self.assertEqual(reloaded["version"], "v2.6.7")
+
+
+    def test_plan_updates_requires_every_pinned_asset(self):
+        # A release payload missing the CLI zip asset must fail closed.
+        incomplete = payload()
+        incomplete["assets"] = [entry for entry in incomplete["assets"]
+                                if entry["name"] == upstream.ASSET]
+        with self.assertRaisesRegex(ValueError, upstream.CLI_ZIP_ASSET):
+            upstream.plan_updates(incomplete, "v2.4.5", lock())
+
+    def test_apply_multi_asset_plan_writes_both_assets(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "packaging").mkdir()
+            (root / "VERSION").write_text("v2.4.5\n")
+            (root / upstream.LOCK_PATH).write_text(json.dumps(lock()))
+            plans = upstream.plan_updates(payload(), "v2.4.5", lock())
+            combined = dict(plans[0])
+            combined["assets"] = {item["asset"]: {"url": item["url"], "sha256": item["sha256"]}
+                                  for item in plans}
+            upstream.apply_plan(root, lock(), combined)
+            updated = json.loads((root / upstream.LOCK_PATH).read_text())
+            self.assertEqual(updated["assets"][upstream.ASSET]["sha256"], SHA_B)
+            self.assertEqual(updated["assets"][upstream.CLI_ZIP_ASSET]["sha256"], SHA_C)
+            self.assertIn("/v2.6.7/", updated["assets"][upstream.CLI_ZIP_ASSET]["url"])
+            current, _ = upstream.load_current(root)
+            self.assertEqual(current, "v2.6.7")
+
+    def test_load_current_rejects_missing_cli_zip_asset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "packaging").mkdir()
+            (root / "VERSION").write_text("v2.4.5\n")
+            broken = lock()
+            del broken["assets"][upstream.CLI_ZIP_ASSET]
+            (root / upstream.LOCK_PATH).write_text(json.dumps(broken))
+            with self.assertRaisesRegex(ValueError, "CLI_ZIP_ASSET|opencode-windows-x64.zip"):
+                upstream.load_current(root)
 
     def test_load_current_rejects_version_lock_drift(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -19,15 +19,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: npm ci --ignore-scripts --no-fund
-      - run: node --test tests/patch-desktop.test.mjs
       - run: python scripts/ci-run.py python -m unittest discover -s tests -p "test_*.py"
 
   prepare:
@@ -88,14 +82,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: npm ci --ignore-scripts --no-fund
       - name: Download the patched CLI binary built on Linux
         uses: actions/download-artifact@v4
         with:

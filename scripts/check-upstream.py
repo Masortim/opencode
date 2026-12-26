@@ -3,8 +3,10 @@
 
 The portable build is pinned to one upstream release in VERSION +
 packaging/upstream-lock.json. This script queries the official repository's
-latest stable release, verifies the Windows x64 desktop asset and its
-sha256 digest from the GitHub API, and reports whether the pin is behind.
+latest stable release, verifies the Windows x64 desktop and CLI zip
+assets and their sha256 digests from the GitHub API, and reports whether
+the pin is behind. (The CLI zip is pinned too: its binary embeds the Rune
+Web bundle that packaging/build-cli.py reuses for the rebuilt CLI.)
 With --apply it rewrites VERSION and packaging/upstream-lock.json to the new
 release so the scheduled workflow in .github/workflows/auto-update.yml can
 commit the bump and dispatch the normal tested portable release build.
@@ -33,6 +35,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM_REPO = "anomalyco/opencode"
 ASSET = "opencode-desktop-win-x64.exe"
+CLI_ZIP_ASSET = "opencode-windows-x64.zip"
+ASSETS = (ASSET, CLI_ZIP_ASSET)
 LOCK_PATH = Path("packaging/upstream-lock.json")
 VERSION_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -73,8 +77,9 @@ def load_current(root: Path) -> tuple[str, dict]:
     lock = json.loads((root / LOCK_PATH).read_text(encoding="utf-8"))
     if lock.get("version") != version:
         raise ValueError("VERSION and packaging/upstream-lock.json must pin the same upstream release")
-    if not isinstance(lock.get("assets", {}).get(ASSET), dict):
-        raise ValueError(f"Pinned Windows asset missing from upstream lock: {ASSET}")
+    for asset in ASSETS:
+        if not isinstance(lock.get("assets", {}).get(asset), dict):
+            raise ValueError(f"Pinned Windows asset missing from upstream lock: {asset}")
     if "source" in lock:
         validate_source_pin(lock["source"], lock.get("repository") or UPSTREAM_REPO)
     return version, lock
@@ -114,12 +119,22 @@ def plan_update(payload: dict, current_version: str, lock: dict,
             "latest_version": latest, "url": url, "sha256": sha256, "update_available": True}
 
 
+def plan_updates(payload: dict, current_version: str, lock: dict,
+                 repo: str = UPSTREAM_REPO) -> list[dict]:
+    """Plan the bump for every pinned asset; all-or-nothing, fail closed."""
+    return [plan_update(payload, current_version, lock, repo=repo, asset=asset) for asset in ASSETS]
+
+
 def apply_plan(root: Path, lock: dict, plan: dict, source: dict | None = None) -> None:
     updated = dict(lock)
     updated["repository"] = plan["repo"]
     updated["version"] = plan["latest_version"]
     assets = dict(lock.get("assets", {}))
-    assets[plan["asset"]] = {"url": plan["url"], "sha256": plan["sha256"]}
+    if "assets" in plan:
+        for name, entry in plan["assets"].items():
+            assets[name] = {"url": entry["url"], "sha256": entry["sha256"]}
+    else:
+        assets[plan["asset"]] = {"url": plan["url"], "sha256": plan["sha256"]}
     updated["assets"] = assets
     if source is not None:
         updated["source"] = validate_source_pin(source, plan["repo"])
@@ -219,7 +234,11 @@ def main(argv=None) -> int:
         if lock.get("repository") not in (None, args.repo):
             raise ValueError(f"Upstream lock tracks {lock['repository']!r}, not {args.repo!r}; refusing to switch sources silently")
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-        plan = plan_update(fetch_latest(args.repo, token), current, lock, repo=args.repo)
+        payload = fetch_latest(args.repo, token)
+        plans = plan_updates(payload, current, lock, repo=args.repo)
+        plan = dict(plans[0])
+        plan["assets"] = {item["asset"]: {"url": item["url"], "sha256": item["sha256"]} for item in plans}
+        plan["update_available"] = all(item["update_available"] for item in plans)
         changed = False
         if args.refresh_source:
             source = fetch_source_info(args.repo, current, token)
@@ -250,7 +269,9 @@ def main(argv=None) -> int:
             print(f"Upstream {args.repo} {plan['latest_version']} is newer than pinned {plan['current_version']}{suffix}.")
         else:
             print(f"Pinned {plan['current_version']} already matches the latest {args.repo} release.")
-        print(json.dumps(plan, indent=2, sort_keys=True))
+        print(json.dumps({"assets": plan["assets"], "current_version": plan["current_version"],
+                            "latest_version": plan["latest_version"],
+                            "update_available": plan["update_available"]}, indent=2, sort_keys=True))
         return 0
     except (ValueError, OSError, KeyError, tarfile.TarError) as error:
         print(f"Upstream check error: {error}", file=sys.stderr)
