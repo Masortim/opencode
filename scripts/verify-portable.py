@@ -120,6 +120,13 @@ def verify(pkg):
             if not Path(value.strip()).resolve().is_relative_to(pkg):
                 raise ValueError(f"{key} leaked outside the portable folder: {value}")
         print("  ok: CLI data/config/cache/state/tmp remain inside the package")
+        config_file = pkg / "config" / "opencode" / "opencode.json"
+        if not config_file.is_file():
+            raise ValueError("Launcher did not create the default config/opencode/opencode.json on launch")
+        parsed_config = json.loads(config_file.read_text(encoding="utf-8"))
+        if not isinstance(parsed_config, dict):
+            raise ValueError("Default config/opencode/opencode.json must be a JSON object")
+        print("  ok: launcher created the default config/opencode/opencode.json (portable ~/.config/opencode/opencode.json)")
         smoke_desktop(pkg, env, home)
         if list(home.glob("AppData/**/opencode*")):
             raise ValueError("OpenCode data leaked into the temporary test profile")

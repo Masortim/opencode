@@ -139,6 +139,28 @@ try {
         }
     }
 
+    # OpenCode only writes its global config file when a setting changes (and then
+    # defaults to opencode.jsonc), so a fresh copy has no config file to find or
+    # edit after launch. Create the portable analogue of
+    # ~/.config/opencode/opencode.json (XDG_CONFIG_HOME is <root>\config above;
+    # OPENCODE_CONFIG_DIR, when set, is where upstream looks instead) with an empty
+    # default config - but never overwrite an existing one: an existing
+    # opencode.jsonc is the user's config too, and upstream prefers it when writing.
+    try {
+        $GlobalConfigDir = $env:OPENCODE_CONFIG_DIR
+        if ([string]::IsNullOrWhiteSpace($GlobalConfigDir)) {
+            $GlobalConfigDir = Join-Path (Join-Path $Root 'config') 'opencode'
+        }
+        $GlobalConfigJson = Join-Path $GlobalConfigDir 'opencode.json'
+        $GlobalConfigJsonc = Join-Path $GlobalConfigDir 'opencode.jsonc'
+        if (-not (Test-Path -LiteralPath $GlobalConfigJson) -and -not (Test-Path -LiteralPath $GlobalConfigJsonc)) {
+            [void][IO.Directory]::CreateDirectory($GlobalConfigDir)
+            [IO.File]::WriteAllText($GlobalConfigJson, "{}`n", [System.Text.UTF8Encoding]::new($false))
+        }
+    } catch {
+        [Console]::Error.WriteLine("OpenCode Portable: warning: could not create the default config file: $($_.Exception.Message)")
+    }
+
     if ($Mode -eq 'desktop') {
         if (-not (Test-Path -LiteralPath "$Root\desktop.path")) { throw 'No Electron desktop bundled; rebuild this Windows package.' }
         $Executable = Read-AppPath 'desktop.path'

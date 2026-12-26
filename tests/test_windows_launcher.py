@@ -73,6 +73,35 @@ public class Stub {
         self.assertIn(f"PWD={self.cwd}", result.stdout)
         self.assertIn("USERPROFILE=" + os.environ["USERPROFILE"], result.stdout)
 
+    def test_default_config_created_once_and_never_overwritten(self):
+        config_dir = self.pkg / "config" / "opencode"
+        config_json = config_dir / "opencode.json"
+        config_jsonc = config_dir / "opencode.jsonc"
+        for path in (config_json, config_jsonc):
+            path.unlink(missing_ok=True)
+        try:
+            # Fresh portable copy: launching creates the portable analogue of
+            # ~/.config/opencode/opencode.json with an empty default config.
+            result = self.run_launcher("--cli", "two words")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(config_json.is_file())
+            self.assertEqual(config_json.read_text(encoding="utf-8").strip(), "{}")
+            # An existing config is the user's: never overwritten by later launches.
+            config_json.write_text('{"custom":true}\n', encoding="utf-8")
+            result = self.run_launcher("--cli", "two words")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(config_json.read_text(encoding="utf-8"), '{"custom":true}\n')
+            # An existing opencode.jsonc also counts as the config: no .json is created.
+            config_json.unlink()
+            config_jsonc.write_text('{"jsonc":true}\n', encoding="utf-8")
+            result = self.run_launcher("--cli", "two words")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(config_json.exists())
+            self.assertEqual(config_jsonc.read_text(encoding="utf-8"), '{"jsonc":true}\n')
+        finally:
+            for path in (config_json, config_jsonc):
+                path.unlink(missing_ok=True)
+
     def test_empty_quotes_and_trailing_backslashes(self):
         values = ["", 'embedded"quote', "C:\\folder with spaces\\", "literal&value", "trailing\\"]
         result = self.run_launcher("--cli", *values)
