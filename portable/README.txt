@@ -38,7 +38,9 @@ Automatic updates:
 
 Local application data:
   data/     sessions, database and logs
-  config/   configuration and authorization
+  config/   configuration and authorization (opencode/opencode.json is created
+            with an empty default config on first launch if neither it nor
+            opencode.jsonc exists yet; an existing config is never overwritten)
   cache/    caches and downloaded tools
   state/    CLI state
   desktop/  Electron userData/compile-cache

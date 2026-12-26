@@ -57,6 +57,15 @@ class PortableUpdaterTests(unittest.TestCase):
         self.assertRegex(ini, r"(?m)^UPDATE_REPO=Masortim/opencode$")
         self.assertRegex(ini, r"(?m)^UPDATE_CHECK_INTERVAL_HOURS=24$")
 
+    def test_launcher_creates_default_opencode_config_without_overwriting(self):
+        script = read("portable/run.ps1")
+        # Upstream writes no config file on a plain launch; the launcher creates
+        # the portable analogue of ~/.config/opencode/opencode.json instead.
+        self.assertIn("opencode.json", script)
+        self.assertIn("opencode.jsonc", script)
+        self.assertIn("OPENCODE_CONFIG_DIR", script)
+        self.assertIn("WriteAllText", script)
+
     def test_update_bat_delegates_to_update_ps1(self):
         batch = read("portable/update.bat")
         self.assertIn('"%~dp0update.ps1"', batch)
