@@ -7,11 +7,17 @@ try {
     $Root = $PSScriptRoot
     $Mode = 'desktop'
     $CliOnly = '0'
+    $Proxy = ''
+    $NoProxy = ''
     if (Test-Path -LiteralPath "$Root\portable.ini") {
         foreach ($Line in Get-Content -LiteralPath "$Root\portable.ini") {
             if ($Line -match '^\s*CLI_ONLY\s*=\s*(.*?)\s*$') { $CliOnly = $Matches[1] }
+            if ($Line -match '^\s*PROXY\s*=\s*(.*?)\s*$') { $Proxy = $Matches[1] }
+            if ($Line -match '^\s*NO_PROXY\s*=\s*(.*?)\s*$') { $NoProxy = $Matches[1] }
         }
     }
+    if ($Proxy.Length -ge 2 -and $Proxy.StartsWith('"') -and $Proxy.EndsWith('"')) { $Proxy = $Proxy.Substring(1, $Proxy.Length - 2) }
+    if ($NoProxy.Length -ge 2 -and $NoProxy.StartsWith('"') -and $NoProxy.EndsWith('"')) { $NoProxy = $NoProxy.Substring(1, $NoProxy.Length - 2) }
     if ($CliOnly -notin @('0', '1')) { throw 'CLI_ONLY must be 0 or 1' }
     if ($CliOnly -eq '1') { $Mode = 'cli' }
     $ForceUpdate = $false
@@ -60,6 +66,21 @@ try {
     # The app's own (upstream) auto-updater stays off; update.ps1 updates the whole
     # portable package from this repository's releases instead.
     $env:OPENCODE_DISABLE_AUTOUPDATE = '1'
+    # Optional proxy for provider connections (portable.ini PROXY=/NO_PROXY=).
+    # The Bun-based app honours HTTP_PROXY/HTTPS_PROXY/NO_PROXY for its fetch
+    # calls - directly in CLI mode, and in desktop mode through the sidecar,
+    # which inherits this process' environment - so a proxy prescribed in
+    # portable.ini applies to every provider connection. Empty PROXY leaves
+    # any inherited proxy environment untouched.
+    if ($Proxy -match '^(https?|socks4|socks5)://\S+$') {
+        $env:HTTPS_PROXY = $Proxy
+        $env:HTTP_PROXY = $Proxy
+        $NoProxyList = ((@($NoProxy -split ',') + @('localhost', '127.0.0.1', '::1')) | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
+        $env:NO_PROXY = $NoProxyList
+        $env:no_proxy = $NoProxyList
+    } elseif ($Proxy) {
+        Write-Warning "portable.ini PROXY is not a supported proxy URL (expected http://, https://, socks4:// or socks5:// followed by host[:port]); ignoring it"
+    }
     # Deliberately do NOT inject NODE_OPTIONS here (e.g. --dns-result-order):
     # packaged Electron ignores most Node options and logs "Most NODE_OPTIONs
     # are not supported in packaged apps" (electron/shell/common/

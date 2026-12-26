@@ -30,7 +30,7 @@ using System.Text;
 public class Stub {
   public static int Main(string[] args) {
     Console.OutputEncoding = new UTF8Encoding(false);
-    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE"})
+    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"})
       Console.WriteLine(key+"="+Environment.GetEnvironmentVariable(key));
     Console.WriteLine("PWD="+Directory.GetCurrentDirectory());
     for(int i=0;i<args.Length;i++) Console.WriteLine("ARG["+i+"]=<"+args[i]+">");
@@ -141,6 +141,31 @@ public class Stub {
         self.assertIn("ARG[0]=<two words>", result.stdout)
         self.assertNotIn("<--update>", result.stdout)
         self.assertNotIn("<--cli>", result.stdout)
+
+    def test_ini_proxy_exported_to_app_environment(self):
+        ini_path = self.pkg / "portable.ini"
+        original = ini_path.read_text(encoding="utf-8")
+        try:
+            ini_path.write_text(original + "\nPROXY=http://127.0.0.1:7890\nNO_PROXY=example.internal\n", encoding="utf-8")
+            result = self.run_launcher("--cli", "probe")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("HTTPS_PROXY=http://127.0.0.1:7890", result.stdout)
+            self.assertIn("HTTP_PROXY=http://127.0.0.1:7890", result.stdout)
+            self.assertIn("NO_PROXY=example.internal,localhost,127.0.0.1,::1", result.stdout)
+        finally:
+            ini_path.write_text(original, encoding="utf-8")
+
+    def test_invalid_ini_proxy_warns_and_leaves_environment_untouched(self):
+        ini_path = self.pkg / "portable.ini"
+        original = ini_path.read_text(encoding="utf-8")
+        try:
+            ini_path.write_text(original + "\nPROXY=not-a-url\n", encoding="utf-8")
+            result = self.run_launcher("--cli", "probe", extra_env={"HTTPS_PROXY": "http://shell-proxy:1234"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("not a supported proxy URL", result.stderr)
+            self.assertIn("HTTPS_PROXY=http://shell-proxy:1234", result.stdout)
+        finally:
+            ini_path.write_text(original, encoding="utf-8")
 
 
 if __name__ == "__main__":
