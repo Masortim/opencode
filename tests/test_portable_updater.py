@@ -57,6 +57,25 @@ class PortableUpdaterTests(unittest.TestCase):
         self.assertRegex(ini, r"(?m)^UPDATE_REPO=Masortim/opencode$")
         self.assertRegex(ini, r"(?m)^UPDATE_CHECK_INTERVAL_HOURS=24$")
 
+    def test_updater_retries_transient_network_failures_with_backoff(self):
+        script = read("portable/update.ps1")
+        self.assertIn("function Invoke-PortableWithRetry", script)
+        self.assertIn("[int]$MaxAttempts = 4", script)
+        self.assertIn("Start-Sleep -Seconds $Delay", script)
+        # Both the release lookup and the downloads go through the retry helper,
+        # and downloads land in place only from a completed .part file.
+        self.assertIn("Checking the latest portable release", script)
+        self.assertIn("Downloading opencode-portable-windows-x64.zip\"", script)
+        self.assertIn('"$ZipPath.part"', script)
+        self.assertIn('"$ShaPath.part"', script)
+        self.assertIn("Move-Item -LiteralPath $ZipPart -Destination $ZipPath -Force", script)
+
+    def test_launcher_prefers_ipv4_dns_to_avoid_econnreset(self):
+        script = read("portable/run.ps1")
+        self.assertIn("dns-result-order=ipv4first", script)
+        self.assertIn("dns-result-order", script)
+        self.assertIn("NODE_OPTIONS", script)
+
     def test_launcher_creates_default_opencode_config_without_overwriting(self):
         script = read("portable/run.ps1")
         # Upstream writes no config file on a plain launch; the launcher creates

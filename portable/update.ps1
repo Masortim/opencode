@@ -98,7 +98,9 @@ function Get-PortableLatestRelease {
     param([string]$Repository)
     $Url = "https://api.github.com/repos/$Repository/releases/latest"
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $Release = Invoke-RestMethod -Uri $Url -Headers @{ Accept = 'application/vnd.github+json' } -UserAgent 'OpenCodePortable-Updater/1' -TimeoutSec 20 -UseBasicParsing
+    $Release = Invoke-PortableWithRetry -Description "Checking the latest portable release" -Operation {
+        Invoke-RestMethod -Uri $Url -Headers @{ Accept = 'application/vnd.github+json' } -UserAgent 'OpenCodePortable-Updater/1' -TimeoutSec 20 -UseBasicParsing
+    }
     $Parsed = ConvertTo-PortableVersion ([string]$Release.tag_name)
     if ($null -eq $Parsed) { throw "Latest release tag '$($Release.tag_name)' does not contain a portable version" }
     $ZipAsset = $null
@@ -150,6 +152,30 @@ function Remove-PortablePath {
     param([string]$Path)
     if (Test-Path -LiteralPath $Path) {
         Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Transient network failures (connection resets such as ECONNRESET, timeouts,
+# dropped routes) are common on real networks and usually succeed on a retry.
+# Retry the updater's own HTTP operations - the GitHub API lookup and the
+# release downloads - a few times with backoff before giving up. Integrity is
+# unaffected: callers still verify size/checksums after a successful download,
+# and a download is only moved into place from its .part file on success.
+function Invoke-PortableWithRetry {
+    param([scriptblock]$Operation, [string]$Description, [int]$MaxAttempts = 4)
+    $Delays = @(2, 5, 10)
+    $Attempt = 0
+    while ($true) {
+        $Attempt++
+        try {
+            $Result = & $Operation
+            return $Result
+        } catch {
+            if ($Attempt -ge $MaxAttempts) { throw }
+            $Delay = $Delays[[Math]::Min($Attempt - 1, $Delays.Count - 1)]
+            Write-PortableUpdateWarning "$Description failed (attempt $Attempt/$MaxAttempts): $($_.Exception.Message). Retrying in ${Delay}s..."
+            Start-Sleep -Seconds $Delay
+        }
     }
 }
 
@@ -263,8 +289,16 @@ function Invoke-PortableAutoUpdate {
         $PreviousProgressPreference = $ProgressPreference
         try {
             $ProgressPreference = 'SilentlyContinue'
-            Invoke-WebRequest -Uri $Latest.ZipUrl -OutFile $ZipPath -UseBasicParsing -TimeoutSec 1800
-            Invoke-WebRequest -Uri $Latest.ShaUrl -OutFile $ShaPath -UseBasicParsing -TimeoutSec 60
+            $ZipPart = "$ZipPath.part"
+            Invoke-PortableWithRetry -Description "Downloading opencode-portable-windows-x64.zip" -Operation {
+                Invoke-WebRequest -Uri $Latest.ZipUrl -OutFile $ZipPart -UseBasicParsing -TimeoutSec 1800
+            }
+            Move-Item -LiteralPath $ZipPart -Destination $ZipPath -Force
+            $ShaPart = "$ShaPath.part"
+            Invoke-PortableWithRetry -Description "Downloading opencode-portable-windows-x64.zip.sha256" -Operation {
+                Invoke-WebRequest -Uri $Latest.ShaUrl -OutFile $ShaPart -UseBasicParsing -TimeoutSec 60
+            }
+            Move-Item -LiteralPath $ShaPart -Destination $ShaPath -Force
         } finally {
             $ProgressPreference = $PreviousProgressPreference
         }

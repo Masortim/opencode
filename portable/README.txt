@@ -36,6 +36,18 @@ Automatic updates:
   the old launcher without an updater: download the current ZIP once, after
   that every release updates itself.
 
+Network failures (ECONNRESET: socket connection closed unexpectedly):
+  the launcher starts the app preferring IPv4 DNS results
+  (NODE_OPTIONS=--dns-result-order=ipv4first, appended to any existing
+  NODE_OPTIONS), which avoids IPv6-first connection resets on broken-IPv6
+  networks, and the updater retries its release check and downloads up to
+  4 times with 2/5/10s backoff (a download lands only from a complete
+  .part file, checksum verification stays fail-closed). A reset in the
+  middle of a model response stream is upstream behaviour and may still
+  require resuming the session manually; newer upstream releases classify
+  such network failures and retry them, and portable auto-releases pick
+  those versions up automatically.
+
 Local application data:
   data/     sessions, database and logs
   config/   configuration and authorization (opencode/opencode.json is created
