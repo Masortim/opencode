@@ -22,10 +22,10 @@ def make_tree(base: Path) -> Path:
     util.mkdir(parents=True)
     core.mkdir(parents=True)
     ai.mkdir(parents=True)
-    shutil.copy2(FIXTURES / "app-node-platform-2.4.5.ts", util / "app-node-platform.ts")
-    shutil.copy2(FIXTURES / "client-tls.bun-2.4.5.ts", core / "client-tls.bun.ts")
-    shutil.copy2(FIXTURES / "provider-error-2.4.5.ts", ai / "provider-error.ts")
-    shutil.copy2(FIXTURES / "model-retry-2.4.5.ts", base / "packages/core/src/model-retry.ts")
+    shutil.copy2(FIXTURES / "app-node-platform-2.6.7.ts", util / "app-node-platform.ts")
+    shutil.copy2(FIXTURES / "client-tls.bun-2.6.7.ts", core / "client-tls.bun.ts")
+    shutil.copy2(FIXTURES / "provider-error-2.6.7.ts", ai / "provider-error.ts")
+    shutil.copy2(FIXTURES / "model-retry-2.6.7.ts", base / "packages/core/src/model-retry.ts")
     return base
 
 
@@ -83,13 +83,13 @@ class ApplyProviderRetryPatchTests(unittest.TestCase):
         # metadata detail, and metadata retry-after feeds the schedule.
         self.assertIn("providerMessageFromRaw(input)", error)
         self.assertIn("retry_after_seconds", error)
-        self.assertIn("return new QuotaExceededError({ ...details, retryAfterMs })", error)
-        self.assertNotIn("message: input.message, body: input.rawBody", error)
+        self.assertIn("return new AIError.QuotaExceeded({ ...details, retryAfterMs })", error)
+        self.assertNotIn("message: input.message,", error)
         # RateLimit/ProviderInternal get a bounded extra retry budget once the
         # general allowance is spent (saturated shared free-tier pools).
         self.assertIn("PROVIDER_WAIT_MAX_MS = 180_000", retry)
         self.assertIn("providerWaitMs + gap > PROVIDER_WAIT_MAX_MS", retry)
-        self.assertIn('tag !== "RateLimit" && !(tag === "ProviderInternal" && requested !== undefined)', retry)
+        self.assertIn('reason._tag !== "RateLimit" && !(reason._tag === "Provider" && reason.problem === "internal"', retry)
 
     def test_second_run_detects_already_applied(self):
         cli_builder.apply_provider_retry_patch(self.root)
@@ -98,7 +98,7 @@ class ApplyProviderRetryPatchTests(unittest.TestCase):
     def test_tampered_anchor_fails_closed(self):
         error = self.root / "packages/ai/src/provider-error.ts"
         error.write_text(error.read_text().replace(
-            "return new QuotaExceededError({ ...details, retryAfterMs: input.retryAfterMs })",
+            "return new AIError.QuotaExceeded({ ...details, retryAfterMs: input.retryAfterMs })",
             "return new QuotaExceededError(details)"))
         with self.assertRaisesRegex(ValueError, "matched 0"):
             cli_builder.apply_provider_retry_patch(self.root)

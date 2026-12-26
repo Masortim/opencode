@@ -30,7 +30,7 @@ using System.Text;
 public class Stub {
   public static int Main(string[] args) {
     Console.OutputEncoding = new UTF8Encoding(false);
-    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY"})
+    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "RUNE_DIRS_ROOT"})
       Console.WriteLine(key+"="+Environment.GetEnvironmentVariable(key));
     Console.WriteLine("PWD="+Directory.GetCurrentDirectory());
     for(int i=0;i<args.Length;i++) Console.WriteLine("ARG["+i+"]=<"+args[i]+">");
@@ -67,6 +67,7 @@ public class Stub {
                                ("XDG_CACHE_HOME", "cache"), ("XDG_STATE_HOME", "state"), ("APPDATA", "config")):
             self.assertIn(f"{key}={self.pkg / directory}", result.stdout)
         self.assertIn("OPENCODE_DISABLE_AUTOUPDATE=1", result.stdout)
+        self.assertIn(f"RUNE_DIRS_ROOT={self.pkg / 'desktop'}", result.stdout)
         self.assertIn("ARG[0]=<two words>", result.stdout)
         self.assertIn("ARG[1]=<Код !>", result.stdout)
         self.assertNotIn("<--cli>", result.stdout)

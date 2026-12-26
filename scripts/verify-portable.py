@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Verify the extracted Windows portable ZIP using its real launcher and Electron app."""
+"""Verify the extracted Windows portable ZIP using its real launcher and Rune desktop app."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,6 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "packaging"))
 
 
 def launcher(pkg):
@@ -21,9 +20,9 @@ def launcher(pkg):
 
 def stop(process):
     subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
-    # Electron can detach renderer/crashpad children from the PowerShell launcher.
+    # The desktop can detach helper children from the PowerShell launcher.
     # On this disposable CI runner, also stop any remaining packaged app processes.
-    subprocess.run(["taskkill", "/IM", "OpenCode.exe", "/T", "/F"], capture_output=True)
+    subprocess.run(["taskkill", "/IM", "opencode-desktop.exe", "/T", "/F"], capture_output=True)
     try:
         process.wait(timeout=8)
     except subprocess.TimeoutExpired:
@@ -51,10 +50,13 @@ def smoke_desktop(pkg, env, cwd):
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise ValueError(f"Desktop exited with code {process.returncode}: {output_of(log)[-3000:]}")
-            if (pkg / "desktop/compile-cache").is_dir():
+            # Rune roots every folder it writes at RUNE_DIRS_ROOT (the launcher
+            # sets it to <pkg>/desktop); content appearing there proves the
+            # portable profile is in use instead of the test profile's AppData.
+            if any((pkg / "desktop").iterdir()):
                 ready_since = ready_since or time.monotonic()
                 if time.monotonic() - ready_since >= 10:
-                    print("  ok: Electron stayed alive and created its portable profile")
+                    print("  ok: Rune desktop stayed alive and created its portable profile under desktop/")
                     return
             time.sleep(0.5)
         raise ValueError(f"Desktop did not create its portable profile: {output_of(log)[-3000:]}")
@@ -68,7 +70,7 @@ def verify(pkg):
     pkg = pkg.resolve(strict=True)
     manifest = json.loads((pkg / "BUILD.json").read_text(encoding="utf-8"))
     if manifest.get("target") != "windows-x64" or manifest.get("kind") != "desktop":
-        raise ValueError("Expected a Windows x64 Electron desktop package")
+        raise ValueError("Expected a Windows x64 desktop package")
     for file in ("run.bat", "run.ps1", "update.bat", "update.ps1", "portable.ini", "cli.path", "desktop.path", "VERSION", "README.txt", "LICENSE", "licenses/opencode-MIT.txt"):
         if not (pkg / file).is_file():
             raise ValueError(f"Missing package file: {file}")
@@ -79,8 +81,8 @@ def verify(pkg):
         if not manifest.get(key) or not (pkg / manifest[key]).is_file():
             raise ValueError(f"Missing {key} executable")
     patches = manifest["patches"]
-    if patches.get("environment") != 1 or patches.get("protocol") != 1 or patches.get("consoleMessage") != 1:
-        raise ValueError("Required portable environment, protocol, or console-message patches are missing")
+    if patches.get("desktop_kind") != "rune":
+        raise ValueError("BUILD.json does not declare the Rune desktop payload")
     cli_build = manifest.get("cli_build") or {}
     if cli_build.get("source") != "rebuilt-from-pinned-upstream":
         raise ValueError("CLI binary was not rebuilt from pinned upstream source (packaging/build-cli.py); "
@@ -99,14 +101,6 @@ def verify(pkg):
         raise ValueError("portable.ini must default to AUTOUPDATE=1 so released copies self-update")
     if not re.search(r"(?m)^PROXY=", ini):
         raise ValueError("portable.ini must ship a PROXY= setting so users can prescribe a proxy for provider connections")
-    resources = (pkg / manifest["cli"]).parent
-    if (resources / "app-update.yml").exists():
-        raise ValueError("Desktop updater feed must not be present in a portable build")
-    from asar import Asar
-    import hashlib
-    archive = Asar(resources / "app.asar")
-    if hashlib.sha256(archive.header_string).hexdigest() != patches["asar_header_sha256"]:
-        raise ValueError("Patched ASAR header does not match BUILD.json")
     cli_exe = pkg / manifest["cli"]
     if hashlib.sha256(cli_exe.read_bytes()).hexdigest() != cli_build.get("sha256"):
         raise ValueError("Packaged CLI binary does not match BUILD.json sha256")
@@ -114,9 +108,9 @@ def verify(pkg):
     if not cli_version_file.is_file() \
             or cli_version_file.read_text(encoding="utf-8").strip() != manifest["version"].removeprefix("v"):
         raise ValueError("Packaged opencode-cli.version does not match BUILD.json version")
-    print("  ok: Electron payload, portable patches, rebuilt CLI provenance and updater removal")
+    print("  ok: Rune payload, rebuilt CLI provenance and updater declaration")
 
-    # Electron descendants may briefly retain the inherited smoke-log handle after
+    # Desktop descendants may briefly retain the inherited smoke-log handle after
     # taskkill returns. Best-effort cleanup prevents that transient Windows lock
     # from invalidating an otherwise successful app smoke-test.
     with tempfile.TemporaryDirectory(prefix="opencode-verify-", ignore_cleanup_errors=True) as temp:
@@ -147,8 +141,9 @@ def verify(pkg):
             raise ValueError("Default config/opencode/opencode.json must be a JSON object")
         print("  ok: launcher created the default config/opencode/opencode.json (portable ~/.config/opencode/opencode.json)")
         smoke_desktop(pkg, env, home)
-        if list(home.glob("AppData/**/opencode*")):
-            raise ValueError("OpenCode data leaked into the temporary test profile")
+        leaked = [path for path in home.rglob("*") if "opencode" in path.name.lower()]
+        if leaked:
+            raise ValueError(f"OpenCode data leaked into the temporary test profile: {leaked[:3]}")
     print("==> PASS (Windows x64 desktop)")
 
 

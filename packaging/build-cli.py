@@ -112,9 +112,15 @@ export * as ClientTls from "./client-tls.bun.js\""""
 
 
 # Provider-retry patch anchors (see apply_provider_retry_patch). Byte-identical
-# to the pinned v2.4.5 tree or the build fails closed.
+# to the pinned v2.6.7 tree or the build fails closed.
 PROVIDER_ERROR_DETAILS_OLD = """export function classifyProviderFailure(input: ProviderFailure): AIError["reason"] {
-  const details = { message: input.message, body: input.rawBody, http: input.http, cause: input.cause }"""
+  const details = {
+    message: input.message,
+    body: input.rawBody,
+    http: input.http,
+    cause: input.cause,
+    code: reportedCode(input.rawBody, input.http),
+  }"""
 
 PROVIDER_ERROR_DETAILS_NEW = """// Gateways such as OpenRouter wrap upstream failures in a generic
 // "Provider returned error" message and put the actionable explanation
@@ -142,33 +148,33 @@ const providerRetryAfterMs = (input: ProviderFailure): number | undefined => {
 }
 
 export function classifyProviderFailure(input: ProviderFailure): AIError["reason"] {
-  const details = { message: providerMessageFromRaw(input), body: input.rawBody, http: input.http, cause: input.cause }
+  const details = {
+    message: providerMessageFromRaw(input),
+    body: input.rawBody,
+    http: input.http,
+    cause: input.cause,
+    code: reportedCode(input.rawBody, input.http),
+  }
   const retryAfterMs = providerRetryAfterMs(input)"""
 
-PROVIDER_QUOTA_OLD = "return new QuotaExceededError({ ...details, retryAfterMs: input.retryAfterMs })"
-PROVIDER_QUOTA_NEW = "return new QuotaExceededError({ ...details, retryAfterMs })"
+PROVIDER_QUOTA_OLD = "return new AIError.QuotaExceeded({ ...details, retryAfterMs: input.retryAfterMs })"
+PROVIDER_QUOTA_NEW = "return new AIError.QuotaExceeded({ ...details, retryAfterMs })"
 
-PROVIDER_RATELIMIT_OLD = """    return new RateLimitError({
+PROVIDER_RATELIMIT_OLD = """    return new AIError.RateLimit({
       ...details,
       retryAfterMs: input.retryAfterMs,
       rateLimit: input.rateLimit,
     })"""
 
-PROVIDER_RATELIMIT_NEW = """    return new RateLimitError({
+PROVIDER_RATELIMIT_NEW = """    return new AIError.RateLimit({
       ...details,
       retryAfterMs,
       rateLimit: input.rateLimit,
     })"""
 
-PROVIDER_INTERNAL_OLD = """    return new ProviderInternalError({
-      ...details,
-      retryAfterMs: input.retryAfterMs,
-    })"""
+PROVIDER_INTERNAL_OLD = 'return new AIError.Provider({ ...details, problem: "internal", retryAfterMs: input.retryAfterMs })'
 
-PROVIDER_INTERNAL_NEW = """    return new ProviderInternalError({
-      ...details,
-      retryAfterMs,
-    })"""
+PROVIDER_INTERNAL_NEW = 'return new AIError.Provider({ ...details, problem: "internal", retryAfterMs })'
 
 RETRY_AFTER_MAX_OLD = 'const RETRY_AFTER_MAX = Duration.toMillis("15 minutes")'
 
@@ -176,7 +182,7 @@ RETRY_AFTER_MAX_NEW = RETRY_AFTER_MAX_OLD + """
 
 /**
  * Extra waiting granted after the general retry allowance is spent on a
- * provider capacity failure (RateLimit/ProviderInternal): shared upstream
+ * provider capacity failure (RateLimit, or internal Provider failures): shared upstream
  * pools behind gateways (e.g. free-tier models) stay saturated for minutes
  * while still asking clients to retry shortly, so a few increasingly spaced
  * attempts get about three more minutes before the error surfaces.
@@ -197,10 +203,10 @@ POLICY_EXHAUSTED_OLD = """      if (!next) return undefined
       const [, duration] = next"""
 
 POLICY_EXHAUSTED_NEW = """      if (!next) {
-        const tag = input.cause.reason._tag
+        const reason = input.cause.reason
         const requested = retryAfter(input)
         if (!input.retry) return undefined
-        if (tag !== "RateLimit" && !(tag === "ProviderInternal" && requested !== undefined)) return undefined
+        if (reason._tag !== "RateLimit" && !(reason._tag === "Provider" && reason.problem === "internal" && requested !== undefined)) return undefined
         const gap = Math.max(
           Math.min(30_000, 5_000 * 2 ** providerRetries),
           requested === undefined ? 0 : Math.min(requested, 60_000),
@@ -431,7 +437,7 @@ def apply_provider_retry_patch(tree: Path) -> str:
     retry_text = retry_file.read_text(encoding="utf-8")
     error_patched = "providerMessageFromRaw(input)" in error_text
     retry_patched = "PROVIDER_WAIT_MAX_MS" in retry_text and "providerWaitMs" in retry_text
-    error_unpatched = "message: input.message, body: input.rawBody" in error_text
+    error_unpatched = "message: input.message," in error_text
     retry_unpatched = "if (!next) return undefined" in retry_text
     if error_patched and retry_patched and not error_unpatched and not retry_unpatched:
         return "already-applied"

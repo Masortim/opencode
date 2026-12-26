@@ -57,6 +57,10 @@ try {
     $env:XDG_CACHE_HOME = "$Root\cache"
     $env:XDG_STATE_HOME = "$Root\state"
     $env:OPENCODE_DESKTOP_TEST_ROOT = $Root
+    # Upstream >= v2.6.7 desktop is the native Rune shell: RUNE_DIRS_ROOT moves
+    # every folder it writes (profile, CLI staging, browser engine) under one
+    # root - point it at the preserved portable desktop/ directory.
+    $env:RUNE_DIRS_ROOT = "$Root\desktop"
     $env:TMP = "$Root\tmp"
     $env:TEMP = "$Root\tmp"
     $env:TMPDIR = "$Root\tmp"
