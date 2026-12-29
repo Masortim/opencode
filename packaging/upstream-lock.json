@@ -1,20 +1,20 @@
 {
   "repository": "anomalyco/opencode",
-  "version": "v2.6.7",
+  "version": "v2.7.0",
   "assets": {
     "opencode-desktop-win-x64.exe": {
-      "url": "https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-desktop-win-x64.exe",
-      "sha256": "a1c01f9824289eab1dbf34abcf0baf4c96d2bfcca121eb4f81ae53109b0c120c"
+      "url": "https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-desktop-win-x64.exe",
+      "sha256": "ba880e36b44b92181ad9f9fcc6a0d6e0899c2f28fe4d5dcaad211f692cee22a6"
     },
     "opencode-windows-x64.zip": {
-      "url": "https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-windows-x64.zip",
-      "sha256": "f0714eb89b2dc8390b75f1a739f7ac6bd1a873b046db6673672dd9d8d939f1c2"
+      "url": "https://github.com/anomalyco/opencode/releases/download/v2.7.0/opencode-windows-x64.zip",
+      "sha256": "f4c6984bf4c2a1992ddaba521ffb6d2010928257b625a73c503f7f793c0dd7fa"
     }
   },
   "source": {
-    "commit": "e78283a2217c8c7501c5b45a4687ab1781f8e8c2",
-    "tarball_sha256": "db86404bc220157d72f8751c3f61ef2a1312e90b174401d2929df7f2d490d93c",
-    "tarball_url": "https://codeload.github.com/anomalyco/opencode/tar.gz/e78283a2217c8c7501c5b45a4687ab1781f8e8c2",
+    "commit": "0bca64a044e2313bc4120aabb9b7eef995dcee1c",
+    "tarball_sha256": "320b15612a28c8e218cf9ff7ebb17127c6017576ff44a728e083296d988740b9",
+    "tarball_url": "https://codeload.github.com/anomalyco/opencode/tar.gz/0bca64a044e2313bc4120aabb9b7eef995dcee1c",
     "bun_version": "1.4.4"
   }
 }
