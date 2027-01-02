@@ -16,6 +16,7 @@ spec.loader.exec_module(cli_builder)
 
 FIXTURES = ROOT / "tests" / "fixtures"
 FALLBACK = (ROOT / "packaging" / "patches" / "tls-fallback.ts").read_text(encoding="utf-8")
+FREE_LIMIT_FALLBACK = (ROOT / "packaging" / "patches" / "free-limit-fallback.ts").read_text(encoding="utf-8")
 
 
 def make_tree(base: Path) -> Path:
@@ -98,6 +99,16 @@ class ApplyProviderRetryPatchTests(unittest.TestCase):
         cli_builder.apply_provider_retry_patch(self.root)
         self.assertEqual(cli_builder.apply_provider_retry_patch(self.root), "already-applied")
 
+    def test_applies_to_v270_google_retry_layout(self):
+        error = self.root / "packages/ai/src/provider-error.ts"
+        shutil.copy2(FIXTURES / "provider-error-2.7.0.ts", error)
+        self.assertEqual(cli_builder.apply_provider_retry_patch(self.root), "applied")
+        text = error.read_text()
+        self.assertIn("providerMessageFromRaw(input)", text)
+        self.assertIn("providerRetryAfterMs(input) ?? google.retryAfterMs", text)
+        self.assertIn("return new AIError.QuotaExceeded({ ...details, retryAfterMs })", text)
+        self.assertNotIn("const retryAfterMs = input.retryAfterMs ?? google.retryAfterMs", text)
+
     def test_tampered_anchor_fails_closed(self):
         error = self.root / "packages/ai/src/provider-error.ts"
         error.write_text(error.read_text().replace(
@@ -111,6 +122,59 @@ class ApplyProviderRetryPatchTests(unittest.TestCase):
         error.write_text(error.read_text() + "\n// providerMessageFromRaw(input)\n")
         with self.assertRaisesRegex(ValueError, "partially provider-retry-patched"):
             cli_builder.apply_provider_retry_patch(self.root)
+
+
+class ApplyFreeLimitFallbackPatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        runner = self.root / "packages/core/src/session/runner"
+        runner.mkdir(parents=True)
+        shutil.copy2(FIXTURES / "free-limit-step-2.7.0.ts", runner / "step.ts")
+        shutil.copy2(FIXTURES / "free-limit-llm-2.7.0.ts", runner / "llm.ts")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_applies_to_pinned_runner_and_vendors_helper(self):
+        self.assertEqual(cli_builder.apply_free_limit_fallback_patch(self.root, FREE_LIMIT_FALLBACK), "applied")
+        step = (self.root / "packages/core/src/session/runner/step.ts").read_text()
+        llm = (self.root / "packages/core/src/session/runner/llm.ts").read_text()
+        helper = self.root / "packages/core/src/session/free-limit-fallback.ts"
+        self.assertIn('import { isFreeUsageLimit } from "../free-limit-fallback.js"', step)
+        self.assertIn("FreeLimit: {}", step)
+        self.assertIn("recoverFreeLimit(streamFailure)", step)
+        self.assertIn("freeLimitFallbackRef", llm)
+        self.assertIn("SessionEvent.ModelSelected", llm)
+        self.assertIn("commitFreeLimitFallback", llm)
+        self.assertIn('outcome._tag === "Retry" && fallbackPending', llm)
+        self.assertIn("if (fallbackPending) yield* commitFreeLimitFallback()", llm)
+        self.assertIn("const checked: SessionContext.Loaded =", llm)
+        self.assertIn("const loaded: SessionContext.Loaded =", llm)
+        self.assertEqual(helper.read_text(), FREE_LIMIT_FALLBACK)
+
+    def test_second_run_detects_already_applied(self):
+        cli_builder.apply_free_limit_fallback_patch(self.root, FREE_LIMIT_FALLBACK)
+        self.assertEqual(
+            cli_builder.apply_free_limit_fallback_patch(self.root, FREE_LIMIT_FALLBACK), "already-applied")
+
+    def test_tampered_anchor_fails_closed(self):
+        step = self.root / "packages/core/src/session/runner/step.ts"
+        step.write_text(step.read_text().replace(
+            "if (publisher.hasStarted()) yield* publisher.streamed()",
+            "if (publisher.hasStarted()) yield* publisher.changed()"))
+        with self.assertRaisesRegex(ValueError, "matched 0"):
+            cli_builder.apply_free_limit_fallback_patch(self.root, FREE_LIMIT_FALLBACK)
+
+    def test_partial_patch_fails_closed(self):
+        helper = self.root / "packages/core/src/session/free-limit-fallback.ts"
+        helper.write_text(FREE_LIMIT_FALLBACK)
+        with self.assertRaisesRegex(ValueError, "partially free-limit-fallback-patched"):
+            cli_builder.apply_free_limit_fallback_patch(self.root, FREE_LIMIT_FALLBACK)
+
+    def test_incomplete_helper_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            cli_builder.apply_free_limit_fallback_patch(self.root, "export {}")
 
 
 class ExtractTarballTests(unittest.TestCase):

@@ -89,6 +89,8 @@ def verify(pkg):
                          "refusing to verify an unpatched official binary")
     if cli_build.get("tls_patch") not in ("applied", "upstream-native"):
         raise ValueError("CLI binary lacks TLS-fallback provenance in BUILD.json")
+    if cli_build.get("free_limit_fallback_patch") not in ("applied", "already-applied"):
+        raise ValueError("CLI binary lacks free-limit-fallback provenance in BUILD.json")
     if not re.fullmatch(r"[0-9a-f]{40}", cli_build.get("commit") or "") \
             or not re.fullmatch(r"[0-9a-f]{64}", cli_build.get("tarball_sha256") or "") \
             or not re.fullmatch(r"[0-9a-f]{64}", cli_build.get("sha256") or ""):

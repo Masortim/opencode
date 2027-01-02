@@ -30,7 +30,7 @@ using System.Text;
 public class Stub {
   public static int Main(string[] args) {
     Console.OutputEncoding = new UTF8Encoding(false);
-    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "RUNE_DIRS_ROOT"})
+    foreach(string key in new string[] {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_DESKTOP_TEST_ROOT", "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_PORTABLE_NO_AUTOUPDATE", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "RUNE_DIRS_ROOT", "OPENCODE_FREE_LIMIT_FALLBACK", "OPENCODE_FREE_LIMIT_FALLBACK_PROVIDER", "OPENCODE_FREE_LIMIT_FALLBACK_MODEL", "OPENROUTER_API_KEY", "GROQ_API_KEY"})
       Console.WriteLine(key+"="+Environment.GetEnvironmentVariable(key));
     Console.WriteLine("PWD="+Directory.GetCurrentDirectory());
     for(int i=0;i<args.Length;i++) Console.WriteLine("ARG["+i+"]=<"+args[i]+">");
@@ -73,6 +73,26 @@ public class Stub {
         self.assertNotIn("<--cli>", result.stdout)
         self.assertIn(f"PWD={self.cwd}", result.stdout)
         self.assertIn("USERPROFILE=" + os.environ["USERPROFILE"], result.stdout)
+
+    def test_free_limit_fallback_environment_is_explicit_and_validated(self):
+        ini = self.pkg / "portable.ini"
+        original = ini.read_text(encoding="utf-8")
+        try:
+            ini.write_text(original + "\nFREE_LIMIT_FALLBACK=1\nFREE_LIMIT_FALLBACK_PROVIDER=groq\n"
+                           "FREE_LIMIT_FALLBACK_MODEL=allam-2-7b\nGROQ_API_KEY=test-groq-key\n", encoding="utf-8")
+            result = self.run_launcher("--cli", extra_env={"OPENROUTER_API_KEY": "inherited-key"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("OPENCODE_FREE_LIMIT_FALLBACK=1", result.stdout)
+            self.assertIn("OPENCODE_FREE_LIMIT_FALLBACK_PROVIDER=groq", result.stdout)
+            self.assertIn("OPENCODE_FREE_LIMIT_FALLBACK_MODEL=allam-2-7b", result.stdout)
+            self.assertIn("GROQ_API_KEY=test-groq-key", result.stdout)
+            self.assertIn("OPENROUTER_API_KEY=inherited-key", result.stdout)
+            ini.write_text(original + "\nFREE_LIMIT_FALLBACK=maybe\n", encoding="utf-8")
+            result = self.run_launcher("--cli")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("FREE_LIMIT_FALLBACK must be 0 or 1", result.stderr)
+        finally:
+            ini.write_text(original, encoding="utf-8")
 
     def test_default_config_created_once_and_never_overwritten(self):
         config_dir = self.pkg / "config" / "opencode"

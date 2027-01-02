@@ -73,11 +73,12 @@ class BuilderTests(unittest.TestCase):
 
     def test_full_offline_windows_assembly_zip_and_refuse_overwrite(self):
         repo = self.fixture_repo()
+        version = (repo / "VERSION").read_text(encoding="utf-8").strip()
         downloads = self.root / "downloads"
         downloads.mkdir()
         installer = downloads / builder.ASSET
         installer.write_bytes(b"fixture installer")
-        lock = {"version": "v2.6.7", "repository": "anomalyco/opencode", "assets": {
+        lock = {"version": version, "repository": "anomalyco/opencode", "assets": {
             installer.name: {"url": "https://github.com/fixture/" + installer.name,
                              "sha256": builder.digest(installer)}},
             "source": {"commit": "c" * 40, "tarball_sha256": "d" * 64,
@@ -88,8 +89,9 @@ class BuilderTests(unittest.TestCase):
         rebuilt.parent.mkdir()
         rebuilt.write_bytes(b"MZ rebuilt CLI fixture")
         (self.root / "rebuilt" / "opencode-cli.exe.build.json").write_text(json.dumps({
-            "version": "v2.6.7", "target": "windows-x64", "commit": "c" * 40,
+            "version": version, "target": "windows-x64", "commit": "c" * 40,
             "tarball_sha256": "d" * 64, "bun_version": "1.4.4", "tls_patch": "applied",
+            "free_limit_fallback_patch": "applied",
             "sha256": builder.digest(rebuilt), "size": rebuilt.stat().st_size}))
 
         def fake_setup(_installer, dest, _log):
@@ -111,11 +113,12 @@ class BuilderTests(unittest.TestCase):
         # folder) is replaced by the rebuilt pinned-source one, and the
         # sibling version file Rune checks is rewritten to match.
         self.assertEqual((pkg / "bin/app/opencode-cli.exe").read_bytes(), b"MZ rebuilt CLI fixture")
-        self.assertEqual((pkg / "bin/app/opencode-cli.version").read_text().strip(), "2.6.7")
+        self.assertEqual((pkg / "bin/app/opencode-cli.version").read_text().strip(), version.removeprefix("v"))
         self.assertEqual(manifest["cli_build"]["source"], "rebuilt-from-pinned-upstream")
         self.assertEqual(manifest["cli_build"]["commit"], "c" * 40)
         self.assertEqual(manifest["cli_build"]["tarball_sha256"], "d" * 64)
         self.assertEqual(manifest["cli_build"]["tls_patch"], "applied")
+        self.assertEqual(manifest["cli_build"]["free_limit_fallback_patch"], "applied")
         self.assertEqual(manifest["cli_build"]["sha256"], builder.digest(rebuilt))
         # Every built/released copy carries the launcher self-updater, on by default.
         for shipped in ("update.ps1", "update.bat", "run.ps1", "run.bat"):
@@ -148,11 +151,12 @@ class BuilderTests(unittest.TestCase):
         case = self.root / tag
         case.mkdir(parents=True)
         repo = self.fixture_repo(case)
+        version = (repo / "VERSION").read_text(encoding="utf-8").strip()
         downloads = case / "downloads"
         downloads.mkdir()
         installer = downloads / builder.ASSET
         installer.write_bytes(b"fixture installer")
-        lock = {"version": "v2.6.7", "repository": "anomalyco/opencode", "assets": {
+        lock = {"version": version, "repository": "anomalyco/opencode", "assets": {
             installer.name: {"url": "https://github.com/fixture/" + installer.name,
                              "sha256": builder.digest(installer)}}}
         if with_source:
@@ -165,13 +169,16 @@ class BuilderTests(unittest.TestCase):
             cli_binary = case / "rebuilt" / "opencode-cli.exe"
             cli_binary.parent.mkdir()
             cli_binary.write_bytes(b"MZ rebuilt CLI fixture")
-            summary = {"version": "v2.6.7", "target": "windows-x64", "commit": "c" * 40,
+            summary = {"version": version, "target": "windows-x64", "commit": "c" * 40,
                        "tarball_sha256": "d" * 64, "bun_version": "1.4.4", "tls_patch": "applied",
+                       "free_limit_fallback_patch": "applied",
                        "sha256": builder.digest(cli_binary), "size": cli_binary.stat().st_size}
             if rebuilt == "badsha":
                 summary["sha256"] = "e" * 64
             elif rebuilt == "badpatch":
                 summary["tls_patch"] = "none"
+            elif rebuilt == "nofree":
+                summary.pop("free_limit_fallback_patch")
             if rebuilt != "missing-sidecar":
                 (case / "rebuilt" / "opencode-cli.exe.build.json").write_text(json.dumps(summary))
             cli_binary = str(cli_binary)
@@ -207,6 +214,8 @@ class BuilderTests(unittest.TestCase):
             self.assemble("badsha", rebuilt="badsha")
         with self.assertRaisesRegex(ValueError, "tls_patch"):
             self.assemble("badpatch", rebuilt="badpatch")
+        with self.assertRaisesRegex(ValueError, "free_limit_fallback_patch"):
+            self.assemble("nofree", rebuilt="nofree")
         with self.assertRaisesRegex(ValueError, "build summary missing"):
             self.assemble("nosidecar", rebuilt="missing-sidecar")
 

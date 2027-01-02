@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assemble the Windows x64 OpenCode desktop portable package.
 
-Upstream v2.6.7 ships the "Rune" native desktop inside a Rust setup binary
+Upstream v2.7.0 ships the "Rune" native desktop inside a Rust setup binary
 with an embedded .tar.zst payload. The setup is run silently
 (`--silent --dir <scratch>`) to unpack the app into a scratch folder; it is
 never installed into a real location. Build dependencies: Python 3.10+ on a
@@ -147,9 +147,12 @@ def load_cli_build_summary(binary: Path, version: str, source_pin: dict) -> dict
                          "rebuild it with packaging/build-cli.py")
     if summary.get("tls_patch") not in ("applied", "upstream-native"):
         raise ValueError(f"CLI build summary has no usable tls_patch provenance: {summary.get('tls_patch')!r}")
+    if summary.get("free_limit_fallback_patch") not in ("applied", "already-applied"):
+        raise ValueError("CLI build summary has no usable free_limit_fallback_patch provenance; rebuild with packaging/build-cli.py")
     return {"source": "rebuilt-from-pinned-upstream", "commit": summary["commit"],
             "tarball_sha256": summary["tarball_sha256"], "bun_version": summary.get("bun_version") or "",
-            "tls_patch": summary["tls_patch"], "sha256": summary["sha256"]}
+            "tls_patch": summary["tls_patch"], "provider_retry_patch": summary.get("provider_retry_patch") or "",
+            "free_limit_fallback_patch": summary["free_limit_fallback_patch"], "sha256": summary["sha256"]}
 
 
 def install_native(asset: Path, pkg: Path, work: Path, cli_binary=None, version=None) -> tuple[str, str, dict, dict]:

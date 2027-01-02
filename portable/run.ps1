@@ -9,16 +9,31 @@ try {
     $CliOnly = '0'
     $Proxy = ''
     $NoProxy = ''
+    $Fallback = '1'
+    $FallbackProvider = 'openrouter'
+    $FallbackModel = 'openrouter/free'
+    $OpenRouterKey = ''
+    $GroqKey = ''
     if (Test-Path -LiteralPath "$Root\portable.ini") {
         foreach ($Line in Get-Content -LiteralPath "$Root\portable.ini") {
             if ($Line -match '^\s*CLI_ONLY\s*=\s*(.*?)\s*$') { $CliOnly = $Matches[1] }
             if ($Line -match '^\s*PROXY\s*=\s*(.*?)\s*$') { $Proxy = $Matches[1] }
             if ($Line -match '^\s*NO_PROXY\s*=\s*(.*?)\s*$') { $NoProxy = $Matches[1] }
+            if ($Line -match '^\s*FREE_LIMIT_FALLBACK\s*=\s*(.*?)\s*$') { $Fallback = $Matches[1] }
+            if ($Line -match '^\s*FREE_LIMIT_FALLBACK_PROVIDER\s*=\s*(.*?)\s*$') { $FallbackProvider = $Matches[1] }
+            if ($Line -match '^\s*FREE_LIMIT_FALLBACK_MODEL\s*=\s*(.*?)\s*$') { $FallbackModel = $Matches[1] }
+            if ($Line -match '^\s*OPENROUTER_API_KEY\s*=\s*(.*?)\s*$') { $OpenRouterKey = $Matches[1] }
+            if ($Line -match '^\s*GROQ_API_KEY\s*=\s*(.*?)\s*$') { $GroqKey = $Matches[1] }
         }
     }
     if ($Proxy.Length -ge 2 -and $Proxy.StartsWith('"') -and $Proxy.EndsWith('"')) { $Proxy = $Proxy.Substring(1, $Proxy.Length - 2) }
     if ($NoProxy.Length -ge 2 -and $NoProxy.StartsWith('"') -and $NoProxy.EndsWith('"')) { $NoProxy = $NoProxy.Substring(1, $NoProxy.Length - 2) }
     if ($CliOnly -notin @('0', '1')) { throw 'CLI_ONLY must be 0 or 1' }
+    if ($Fallback -notin @('0', '1')) { throw 'FREE_LIMIT_FALLBACK must be 0 or 1' }
+    if ($FallbackProvider -notin @('openrouter', 'groq')) { throw 'FREE_LIMIT_FALLBACK_PROVIDER must be openrouter or groq' }
+    if ([string]::IsNullOrWhiteSpace($FallbackModel) -or $FallbackModel -match '\s' -or $FallbackModel.Contains('#')) {
+        throw 'FREE_LIMIT_FALLBACK_MODEL must be one non-empty exact catalog model ID without whitespace or #'
+    }
     if ($CliOnly -eq '1') { $Mode = 'cli' }
     $ForceUpdate = $false
     $NoUpdate = $false
@@ -98,6 +113,16 @@ try {
     # practice. A user-supplied NODE_OPTIONS from the outer environment is left
     # untouched. The portable layer's ECONNRESET mitigation for its own network
     # operations lives in update.ps1 retries; see README "Сетевые сбои (ECONNRESET)".
+    # Free-limit recovery is opt-in through portable.ini. Keep the selection in
+    # explicit environment variables so both the CLI and the desktop sidecar
+    # inherit exactly the same settings. Non-empty ini keys override inherited
+    # provider keys; blank keys leave an explicitly exported Windows key intact.
+    $env:OPENCODE_FREE_LIMIT_FALLBACK = $Fallback
+    $env:OPENCODE_FREE_LIMIT_FALLBACK_PROVIDER = $FallbackProvider
+    $env:OPENCODE_FREE_LIMIT_FALLBACK_MODEL = $FallbackModel
+    if ($OpenRouterKey.Length -gt 0) { $env:OPENROUTER_API_KEY = $OpenRouterKey }
+    if ($GroqKey.Length -gt 0) { $env:GROQ_API_KEY = $GroqKey }
+
     Remove-Item Env:OPENCODE_TEST_ONBOARDING, Env:OPENCODE_DESKTOP_USER_DATA -ErrorAction SilentlyContinue
 
     function Read-AppPath([string]$Name) {
