@@ -58,6 +58,29 @@ Proxy for provider connections:
   if the provider pool stays saturated the final error shows the
   provider's own explanation instead of the generic wrapper message.
 
+OpenCode free-message quota fallback:
+  The default OpenCode free models remain primary. If OpenCode returns its
+  server-side FreeUsageLimitError/provider.free-limit BEFORE the first response
+  output, the rebuilt CLI can retry that step with your own OpenRouter or Groq
+  free model. Configure it in portable.ini:
+    FREE_LIMIT_FALLBACK=1
+    FREE_LIMIT_FALLBACK_PROVIDER=openrouter       # or groq
+    FREE_LIMIT_FALLBACK_MODEL=openrouter/free     # exact catalog model ID
+    OPENROUTER_API_KEY=your_key                   # or GROQ_API_KEY=your_key
+  For Groq use FREE_LIMIT_FALLBACK_PROVIDER=groq and
+  FREE_LIMIT_FALLBACK_MODEL=allam-2-7b. Model IDs are exact catalog IDs, not
+  the usual provider/model shorthand; OpenRouter IDs can contain slashes.
+  Alternatively export OPENROUTER_API_KEY or GROQ_API_KEY in Windows before
+  launching. A blank/missing key, unknown provider/model, or invalid selection
+  leaves the original OpenCode error visible. The fallback is not a way to
+  remove OpenCode's server-side quota: it spends your provider's own quota and
+  is subject to that provider's limits and terms. Keys in portable.ini are
+  plaintext and portable.ini is preserved by self-updates; prefer Windows
+  environment credentials and never commit a real key. Recovery is only done
+  before output, so a partially streamed response is never duplicated.
+  After a usable fallback step, the session's model selection is updated. A
+  fatal fallback error before that leaves the original selection untouched.
+
 Network failures (ECONNRESET: socket connection closed unexpectedly):
   the launcher deliberately does not inject NODE_OPTIONS - the bundled CLI
   does not honour them, and the packaged desktop shell does not apply them

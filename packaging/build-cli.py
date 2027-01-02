@@ -16,13 +16,19 @@ shared fetch) was closed unmerged by automated PR cleanup, so this script
 rebuilds the CLI from the pinned upstream release source with that fallback
 ported in (packaging/patches/tls-fallback.ts plus exact-match wiring), and
 packaging/build-portable.py embeds the result in place of the installer's
-CLI binary. The desktop/Electron shell remains the official binary. The
+CLI binary. The desktop shell remains the official binary. The
 same rebuild carries a second exact-match patch (apply_provider_retry_patch)
 for gateways like OpenRouter that wrap upstream capacity failures as a
 generic "Provider returned error": it surfaces the actionable detail from
 the error metadata, honours metadata retry-after hints, and grants bounded
 extra retries when a shared upstream pool stays saturated past upstream's
-general retry allowance.
+general retry allowance. A third exact-match patch adds opt-in recovery from
+OpenCode's server-side free-message quota error: when a step has produced no
+output, the runner can resolve the user's configured OpenRouter/Groq free model
+and retry that step there. The default OpenCode models remain in use until that
+error; a missing fallback key or invalid selection leaves the original error
+untouched. A usable fallback step commits that model as the session selection;
+a fatal attempt before one leaves the original selection unchanged.
 
 Fail-closed like the rest of the pipeline: the source tarball is pinned by
 commit + sha256 in the lock, the Bun version must match the lock, the patch
@@ -54,6 +60,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 PATCH_FILE = ROOT / "packaging" / "patches" / "tls-fallback.ts"
+FREE_LIMIT_PATCH_FILE = ROOT / "packaging" / "patches" / "free-limit-fallback.ts"
 TARGET = "windows-x64"
 # The official CLI zip of the pinned release. Its binary embeds the Rune Web
 # bundle (packages/cli/src/app-archive.ts: u32 index length + JSON index +
@@ -121,7 +128,8 @@ export * as ClientTls from "./client-tls.bun.js\""""
 
 
 # Provider-retry patch anchors (see apply_provider_retry_patch). Byte-identical
-# to the pinned v2.6.7 tree or the build fails closed.
+# to the pinned release tree or the build fails closed; v2.7.0 uses the
+# Google-aware layout handled below.
 PROVIDER_ERROR_DETAILS_OLD = """export function classifyProviderFailure(input: ProviderFailure): AIError["reason"] {
   const details = {
     message: input.message,
@@ -185,6 +193,46 @@ PROVIDER_INTERNAL_OLD = 'return new AIError.Provider({ ...details, problem: "int
 
 PROVIDER_INTERNAL_NEW = 'return new AIError.Provider({ ...details, problem: "internal", retryAfterMs })'
 
+# v2.7.0 already computes a Google-aware retryAfterMs and uses it at all three
+# classification sites. Keep the raw gateway detail patch, but adapt to that
+# newer layout instead of trying to replace those already-updated returns.
+PROVIDER_ERROR_DETAILS_NEW_V2 = """// Gateways such as OpenRouter wrap upstream failures in a generic
+// "Provider returned error" message and put the actionable explanation
+// (upstream rate-limit reason, retry guidance) in error.metadata.raw;
+// surface that text instead of the generic wrapper.
+const providerRawDetail = (rawBody: string | undefined) => {
+  try {
+    const parsed = JSON.parse(rawBody ?? "") as { error?: { metadata?: { raw?: unknown; retry_after_seconds?: unknown } } }
+    return parsed?.error?.metadata
+  } catch {
+    return undefined
+  }
+}
+
+const providerMessageFromRaw = (input: ProviderFailure): string => {
+  if (!/^provider returned (?:an )?error$/i.test(input.message.trim())) return input.message
+  const raw = providerRawDetail(input.rawBody)?.raw
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : input.message
+}
+
+const providerRetryAfterMs = (input: ProviderFailure): number | undefined => {
+  if (input.retryAfterMs !== undefined) return input.retryAfterMs
+  const seconds = providerRawDetail(input.rawBody)?.retry_after_seconds
+  return typeof seconds === "number" && seconds > 0 ? seconds * 1000 : undefined
+}
+
+export function classifyProviderFailure(input: ProviderFailure): AIError["reason"] {
+  const details = {
+    message: providerMessageFromRaw(input),
+    body: input.rawBody,
+    http: input.http,
+    cause: input.cause,
+    code: reportedCode(input.rawBody, input.http),
+  }"""
+
+PROVIDER_GOOGLE_RETRY_OLD = "  const retryAfterMs = input.retryAfterMs ?? google.retryAfterMs"
+PROVIDER_GOOGLE_RETRY_NEW = "  const retryAfterMs = providerRetryAfterMs(input) ?? google.retryAfterMs"
+
 RETRY_AFTER_MAX_OLD = 'const RETRY_AFTER_MAX = Duration.toMillis("15 minutes")'
 
 RETRY_AFTER_MAX_NEW = RETRY_AFTER_MAX_OLD + """
@@ -227,6 +275,162 @@ POLICY_EXHAUSTED_NEW = """      if (!next) {
         return { attempt, delay: gap, retry: true }
       }
       const [, duration] = next"""
+
+
+# Free-limit recovery anchors for the pinned v2.7.0 runner. The new module is
+# vendored separately; these replacements only wire it into the existing
+# recovery loop and never retry after provider output has started.
+FREE_STEP_IMPORT_OLD = 'import { SessionRunnerRetry } from "./retry.js"'
+FREE_STEP_IMPORT_NEW = 'import { isFreeUsageLimit } from "../free-limit-fallback.js"\n' + FREE_STEP_IMPORT_OLD
+
+FREE_STEP_OUTCOME_OLD = """  RecoverFull: {}
+  Compacted: {}"""
+FREE_STEP_OUTCOME_NEW = """  FreeLimit: {}
+  RecoverFull: {}
+  Compacted: {}"""
+
+FREE_STEP_INPUT_OLD = """  readonly recoverContinuation: boolean
+  /** A tool whose successful call ends this turn without another model step. */"""
+FREE_STEP_INPUT_NEW = """  readonly recoverContinuation: boolean
+  /** Resolve a fallback only before any provider output was recorded. */
+  readonly recoverFreeLimit?: (failure: AIError) => Effect.Effect<boolean>
+  /** A tool whose successful call ends this turn without another model step. */"""
+
+FREE_STEP_RECOVERY_OLD = """        if (publisher.hasStarted()) yield* publisher.streamed()
+        if (streamInterrupted) yield* stopTools"""
+FREE_STEP_RECOVERY_NEW = """        // A quota rejection before the first event is safe to move to another
+        // model: there is no partial assistant response or tool call to repeat.
+        // Do this before publisher.streamed(), so the failed attempt leaves no
+        // durable Step.Started/Streamed event behind.
+        const recoverFreeLimit = input.recoverFreeLimit
+        if (
+          !streamInterrupted &&
+          !publisher.hasStarted() &&
+          !publisher.record().outputStarted &&
+          isFreeUsageLimit(streamFailure) &&
+          recoverFreeLimit !== undefined &&
+          (yield* restore(recoverFreeLimit(streamFailure)))
+        )
+          return Outcome.FreeLimit()
+        if (publisher.hasStarted()) yield* publisher.streamed()
+        if (streamInterrupted) yield* stopTools"""
+
+FREE_LLM_IMPORT_OLD = 'import { SessionRunnerRetry } from "./retry.js"'
+FREE_LLM_IMPORT_NEW = 'import { freeLimitFallbackRef } from "../free-limit-fallback.js"\n' + FREE_LLM_IMPORT_OLD
+
+FREE_LLM_STATE_OLD = """      let retryAttempt: number | undefined
+      let compactedSinceStep = false
+      while (true) {"""
+FREE_LLM_STATE_NEW = """      let retryAttempt: number | undefined
+      let compactedSinceStep = false
+      let fallbackModel: typeof first.model | undefined
+      let fallbackPrevious: typeof first.session.model | undefined
+      let fallbackPending = false
+      let fallbackRecovered = false
+      const commitFreeLimitFallback = Effect.fnUntraced(function* () {
+        if (!fallbackPending || fallbackModel === undefined) return
+        // Commit only after the fallback has produced a usable step outcome.
+        // A fatal fallback error therefore leaves the user's original selection
+        // untouched; a retry keeps the fallback in memory until it succeeds.
+        yield* bus.publish(SessionEvent.ModelSelected, {
+          sessionID,
+          model: fallbackModel.ref,
+          previous: fallbackPrevious,
+        })
+        fallbackPending = false
+      })
+      const resolveFreeLimitFallback = (loaded: SessionContext.Loaded) =>
+        Effect.suspend(() => {
+          if (
+            fallbackRecovered ||
+            (loaded.model.ref.providerID !== "opencode" && loaded.model.ref.providerID !== "opencode-go")
+          )
+            return Effect.succeed(false)
+          const ref = freeLimitFallbackRef()
+          if (ref === undefined) return Effect.succeed(false)
+          return context.resolveModel(
+            { ...loaded.session, model: ref },
+            { kind: "primary", agent: loaded.agent.id },
+          ).pipe(
+            Effect.map((model) => {
+              // A plugin must not silently redirect the explicitly selected
+              // fallback to a different provider or model.
+              if (model.ref.providerID !== ref.providerID || model.ref.id !== ref.id) return false
+              fallbackModel = model
+              fallbackPrevious = loaded.session.model
+              fallbackPending = true
+              fallbackRecovered = true
+              return true
+            }),
+            // Missing keys, disabled providers and unknown catalog IDs all
+            // preserve the original OpenCode error (fail closed).
+            Effect.orElseSucceed(() => false),
+          )
+        })
+      while (true) {"""
+
+FREE_LLM_CALL_OLD = """            recoverContinuation,
+            recoverOverflow: Effect.suspend(() =>"""
+FREE_LLM_CALL_NEW = """            recoverContinuation,
+            recoverFreeLimit: () => resolveFreeLimitFallback(loaded),
+            recoverOverflow: Effect.suspend(() =>"""
+
+FREE_LLM_OUTCOME_OLD = """          Compacted: Effect.fnUntraced(function* () {
+            recoverOverflow = false"""
+FREE_LLM_OUTCOME_NEW = """          FreeLimit: Effect.fnUntraced(function* () {
+            if (fallbackModel === undefined)
+              return yield* Effect.die(new Error("Free-limit fallback was not resolved"))
+            // Retry this logical step with the resolved fallback. The durable
+            // model-selection event is committed only after a usable outcome;
+            // until then a fatal fallback error leaves the original selection.
+            initial = {
+              ...loaded,
+              session: { ...loaded.session, model: fallbackModel.ref },
+              model: fallbackModel,
+            }
+            assistantMessageID = SessionMessage.ID.create()
+          }),
+          Compacted: Effect.fnUntraced(function* () {
+            recoverOverflow = false"""
+
+FREE_LLM_CHECKED_OLD = "        const checked =\n"
+FREE_LLM_CHECKED_NEW = "        const checked: SessionContext.Loaded =\n"
+FREE_LLM_LOADED_OLD = "        const loaded =\n"
+FREE_LLM_LOADED_NEW = "        const loaded: SessionContext.Loaded =\n"
+
+FREE_LLM_COMPACTION_OLD = """        if (compacted.status === "completed") {
+          mediaLimits.clearSession(sessionID)"""
+FREE_LLM_COMPACTION_NEW = """        if (compacted.status === "completed") {
+          // Compaction itself may have used the fallback before its first
+          // provider step; preserve that selection for the reloaded context.
+          if (fallbackPending) yield* commitFreeLimitFallback()
+          mediaLimits.clearSession(sessionID)"""
+
+FREE_LLM_COMMIT_OLD = """        })
+        if (completed !== undefined) return completed"""
+FREE_LLM_COMMIT_NEW = """        })
+        if (outcome._tag === "Retry" && fallbackPending && fallbackModel !== undefined) {
+          // A transparent retry stays on the fallback too, without committing
+          // the Session selection until one of those attempts succeeds.
+          initial = {
+            ...loaded,
+            session: { ...loaded.session, model: fallbackModel.ref },
+            model: fallbackModel,
+          }
+        }
+        if (
+          fallbackPending &&
+          (outcome._tag === "Completed" ||
+            outcome._tag === "Reloaded" ||
+            outcome._tag === "OutputLimit" ||
+            outcome._tag === "EmptyResponse" ||
+            outcome._tag === "Compacted" ||
+            outcome._tag === "TrimMedia" ||
+            outcome._tag === "RequireSignature" ||
+            outcome._tag === "RecoverFull")
+        )
+          yield* commitFreeLimitFallback()
+        if (completed !== undefined) return completed"""
 
 
 def digest(file: Path, algorithm="sha256") -> str:
@@ -560,10 +764,18 @@ def apply_provider_retry_patch(tree: Path) -> str:
         raise ValueError("Pinned source tree is only partially provider-retry-patched; refusing to build on an unexpected tree")
     error_where = "packages/ai/src/provider-error.ts"
     retry_where = "packages/core/src/model-retry.ts"
-    error_text = _replace_once(error_text, PROVIDER_QUOTA_OLD, PROVIDER_QUOTA_NEW, error_where)
-    error_text = _replace_once(error_text, PROVIDER_RATELIMIT_OLD, PROVIDER_RATELIMIT_NEW, error_where)
-    error_text = _replace_once(error_text, PROVIDER_INTERNAL_OLD, PROVIDER_INTERNAL_NEW, error_where)
-    error_text = _replace_once(error_text, PROVIDER_ERROR_DETAILS_OLD, PROVIDER_ERROR_DETAILS_NEW, error_where)
+    if PROVIDER_GOOGLE_RETRY_OLD in error_text:
+        # v2.7.0 already has the Google retry-after calculation and updated
+        # QuotaExceeded/RateLimit/Provider returns.
+        error_text = _replace_once(
+            error_text, PROVIDER_ERROR_DETAILS_OLD, PROVIDER_ERROR_DETAILS_NEW_V2, error_where + " (v2.7.0)")
+        error_text = _replace_once(
+            error_text, PROVIDER_GOOGLE_RETRY_OLD, PROVIDER_GOOGLE_RETRY_NEW, error_where + " (retry-after)")
+    else:
+        error_text = _replace_once(error_text, PROVIDER_QUOTA_OLD, PROVIDER_QUOTA_NEW, error_where)
+        error_text = _replace_once(error_text, PROVIDER_RATELIMIT_OLD, PROVIDER_RATELIMIT_NEW, error_where)
+        error_text = _replace_once(error_text, PROVIDER_INTERNAL_OLD, PROVIDER_INTERNAL_NEW, error_where)
+        error_text = _replace_once(error_text, PROVIDER_ERROR_DETAILS_OLD, PROVIDER_ERROR_DETAILS_NEW, error_where)
     retry_text = _replace_once(retry_text, RETRY_AFTER_MAX_OLD, RETRY_AFTER_MAX_NEW, retry_where)
     retry_text = _replace_once(retry_text, POLICY_STATE_OLD, POLICY_STATE_NEW, retry_where)
     retry_text = _replace_once(retry_text, POLICY_EXHAUSTED_OLD, POLICY_EXHAUSTED_NEW, retry_where)
@@ -572,6 +784,61 @@ def apply_provider_retry_patch(tree: Path) -> str:
     if "providerMessageFromRaw(input)" not in error_file.read_text(encoding="utf-8") \
             or "PROVIDER_WAIT_MAX_MS" not in retry_file.read_text(encoding="utf-8"):
         raise ValueError("Provider-retry patch verification failed after applying anchors")
+    return "applied"
+
+
+def apply_free_limit_fallback_patch(tree: Path, fallback_text: str | None = None) -> str:
+    """Wire the opt-in OpenCode free-quota fallback into the pinned runner.
+
+    The recovery is deliberately fail-closed: it runs only for the recognized
+    ``FreeUsageLimitError`` before any output/event was recorded, and a missing
+    key, unknown provider/model, or plugin redirection leaves the original
+    error in place. Returns ``applied`` or ``already-applied``; an unexpected
+    partially patched tree is rejected rather than built.
+    """
+    step_file = tree / "packages/core/src/session/runner/step.ts"
+    llm_file = tree / "packages/core/src/session/runner/llm.ts"
+    helper_file = tree / "packages/core/src/session/free-limit-fallback.ts"
+    for required in (step_file, llm_file):
+        if not required.is_file():
+            raise ValueError(f"Pinned source tree is missing {required.relative_to(tree)}; unsupported upstream layout")
+    if fallback_text is None:
+        fallback_text = FREE_LIMIT_PATCH_FILE.read_text(encoding="utf-8")
+    if "isFreeUsageLimit" not in fallback_text or "freeLimitFallbackRef" not in fallback_text:
+        raise ValueError("Vendored free-limit-fallback.ts patch file is incomplete")
+    step_text = step_file.read_text(encoding="utf-8")
+    llm_text = llm_file.read_text(encoding="utf-8")
+    step_patched = "isFreeUsageLimit" in step_text and "Outcome.FreeLimit()" in step_text
+    llm_patched = "freeLimitFallbackRef" in llm_text and "FreeLimit: Effect.fnUntraced" in llm_text
+    helper_present = helper_file.exists()
+    if step_patched and llm_patched and helper_present \
+            and helper_file.read_text(encoding="utf-8") == fallback_text:
+        return "already-applied"
+    if step_patched or llm_patched or helper_present:
+        raise ValueError("Pinned source tree is only partially free-limit-fallback-patched; refusing to build")
+
+    step_where = "packages/core/src/session/runner/step.ts"
+    llm_where = "packages/core/src/session/runner/llm.ts"
+    step_text = _replace_once(step_text, FREE_STEP_IMPORT_OLD, FREE_STEP_IMPORT_NEW, step_where + " (import)")
+    step_text = _replace_once(step_text, FREE_STEP_OUTCOME_OLD, FREE_STEP_OUTCOME_NEW, step_where + " (outcome)")
+    step_text = _replace_once(step_text, FREE_STEP_INPUT_OLD, FREE_STEP_INPUT_NEW, step_where + " (input)")
+    step_text = _replace_once(step_text, FREE_STEP_RECOVERY_OLD, FREE_STEP_RECOVERY_NEW, step_where + " (recovery)")
+    llm_text = _replace_once(llm_text, FREE_LLM_IMPORT_OLD, FREE_LLM_IMPORT_NEW, llm_where + " (import)")
+    llm_text = _replace_once(llm_text, FREE_LLM_STATE_OLD, FREE_LLM_STATE_NEW, llm_where + " (state)")
+    llm_text = _replace_once(llm_text, FREE_LLM_CHECKED_OLD, FREE_LLM_CHECKED_NEW, llm_where + " (checked type)")
+    llm_text = _replace_once(llm_text, FREE_LLM_LOADED_OLD, FREE_LLM_LOADED_NEW, llm_where + " (loaded type)")
+    llm_text = _replace_once(llm_text, FREE_LLM_COMPACTION_OLD, FREE_LLM_COMPACTION_NEW, llm_where + " (compaction)")
+    llm_text = _replace_once(llm_text, FREE_LLM_CALL_OLD, FREE_LLM_CALL_NEW, llm_where + " (attempt input)")
+    llm_text = _replace_once(llm_text, FREE_LLM_OUTCOME_OLD, FREE_LLM_OUTCOME_NEW, llm_where + " (outcome)")
+    llm_text = _replace_once(llm_text, FREE_LLM_COMMIT_OLD, FREE_LLM_COMMIT_NEW, llm_where + " (commit)")
+
+    helper_file.write_text(fallback_text, encoding="utf-8")
+    step_file.write_text(step_text, encoding="utf-8")
+    llm_file.write_text(llm_text, encoding="utf-8")
+    if "isFreeUsageLimit" not in step_file.read_text(encoding="utf-8") \
+            or "freeLimitFallbackRef" not in llm_file.read_text(encoding="utf-8") \
+            or not helper_file.is_file():
+        raise ValueError("Free-limit fallback patch verification failed after applying anchors")
     return "applied"
 
 
@@ -644,6 +911,8 @@ def build(args) -> dict:
         print(f"    TLS handshake fallback: {patch_mode}", flush=True)
         retry_patch_mode = apply_provider_retry_patch(src)
         print(f"    Provider error/retry patch: {retry_patch_mode}", flush=True)
+        free_limit_patch_mode = apply_free_limit_fallback_patch(src)
+        print(f"    Free-limit fallback patch: {free_limit_patch_mode}", flush=True)
         web_assets_mode = "skipped"
         if not args.skip_web_ui:
             # Upstream's CLI build embeds the Rune Web bundle; without it the
@@ -690,6 +959,7 @@ def build(args) -> dict:
         summary = {"version": version, "target": args.target, "commit": pin["commit"],
                    "tarball_sha256": pin["tarball_sha256"], "bun_version": pin["bun_version"],
                    "tls_patch": patch_mode, "provider_retry_patch": retry_patch_mode,
+                   "free_limit_fallback_patch": free_limit_patch_mode,
                    "web_assets": web_assets_mode,
                    "sha256": digest(binary),
                    "size": binary.stat().st_size}
@@ -700,7 +970,7 @@ def build(args) -> dict:
         (output.with_name(output.name + ".build.json")).write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(f"==> CLI binary ready: {output} ({summary['size']} bytes)", flush=True)
-        print(f"    sha256 {summary['sha256']}  tls_patch={patch_mode}  provider_retry_patch={retry_patch_mode}  commit={pin['commit'][:12]}", flush=True)
+        print(f"    sha256 {summary['sha256']}  tls_patch={patch_mode}  provider_retry_patch={retry_patch_mode}  free_limit_fallback_patch={free_limit_patch_mode}  commit={pin['commit'][:12]}", flush=True)
         return summary
     finally:
         if temp is not None:
